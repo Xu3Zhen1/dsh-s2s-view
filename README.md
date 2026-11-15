@@ -2,7 +2,9 @@
 
 > 一个 cordis 插件,让**同一台宿主上的多个 DSH session 互相对话**——按**会话名(标题)**点名即可,并支持**拉起已结束(静止)的 session**。
 
-**实现思路受 a2a 启发,但并非其 fork**:a2a 是跨主机 mesh(hub + WebSocket + presence);而 s2s 是**同宿主单进程**路径,因此**不继承其 hub/网络层**,只借鉴了它的**注入习语**(空闲→`followup`、忙碌→`inject`)。s2s 用一个**进程内 broker** 直接投递,**零 TCP 端口、零 WS、零重连**。原 a2a 版实现留在 main 历史里的 tag `vendor-base`(`vendor: import @dpskh/a2a upstream main snapshot`),作参照。(跨进程/跨机 mesh 请直接用 a2a;非 DSH 标准 A2A agent 需网关类插件。)
+**起点是 a2a,现在不是 a2a 了**:本仓从 `@dpskh/a2a` 的 main 快照起步(tag `vendor-base`),随后在 `0ebc697` 做了 `refactor!: rewrite as a lean, independent same-host s2s plugin`,**整层去掉继承来的 hub + WebSocket mesh**,改成进程内 broker 直投(**零 TCP 端口、零 WS、零重连**),只保留它的一条习语:空闲→`followup`、忙碌→`inject`。此后加的都是 a2a 没有的东西——持久账本、可判定的送达语义、dormant 拉起、只读历史面板。
+
+> ★ 术语提醒:`REPOSITORY.md` 仍写 "trimmed fork",`0ebc697` 写的是 "independent ... plugin"。**两种说法都指同一段历史**,只是口径不同(代码来源 vs 当前形态)。若你只读 README,以本节为准。
 
 > 使用手册见 [USAGE.md](USAGE.md);场景与最佳实践见 [docs/BEST_PRACTICES.md](docs/BEST_PRACTICES.md);设计证据稿见 [docs/SOLUTION.md](docs/SOLUTION.md)(v0.2 历史基线)。
 
@@ -15,10 +17,11 @@
 | 拓扑 | **同宿主/单进程** | 跨进程/跨机(可信局域网) |
 | 传输 | **进程内 broker 直投,零端口** | hub server + WebSocket |
 | 寻址 | **name(标题)主寻址,现读不缓存** | roster / presence |
-| 静止会话 | ✅ 按名**拉起**(`AgentRegistry.resume`)(a2a 没有) | ❌ 仅在线接收方 |
+| 静止会话 | ✅ 按名**拉起**(`AgentRegistry.resume`,并保 `preset` 层)(a2a 没有) | ❌ 仅在线接收方 |
+| 送达语义 | ✅ **`landed` 由目标日志的 `msgId` 推导**,且持久;"已入信箱" ≠ "已送达" | `delivered`/`failed`/`disconnected` 有,但**内存态、不持久** |
 | 防回环 | ✅ 发送侧 hop/限速 | ❌ |
-| 浏览器 UI | ✅ **只读会话历史**(侧栏入口 + 浮层;实时通道 + 会话跳转) | ❌ 无 |
-| 命令面 | ❌ 无(精简) | ✅ |
+| 浏览器 UI | ✅ **只读会话历史**(侧栏入口 + 浮层;推送驱动 + 会话跳转) | Web 协作控制 |
+| 命令面 | ❌ 无(精简) | ✅ `/a2a` |
 
 > ★ 浏览器半边是**只读**的:它读会话历史、发出去的消息仍只走模型工具。它需要 profile 根另挂一份 host 半边(`s2s-history-host.mjs`)——见下文「挂载」。
 
@@ -69,23 +72,37 @@
 
 ## 路线图
 
-- ✅ **进程内重构(R1)**:去掉 hub/WS 网络层,`S2sBroker` 进程内直投;零端口。
-- ✅ **name 主寻址(R2)**:按会话标题点名,现读不缓存;同名/查无显式处理。
-- ✅ **静态会话拉起(R2)**:`AgentRegistry.resume` 拉起 + 信箱 + drain + 防双开。
-- ✅ **预算(R3 部分)**:发送侧 hop/限速。
-- ✅ **会话内定时唤醒(R4)**:`s2s_schedule`(每 N / 定点拉起,到点 idle 才注入 / busy 推后 / dormant 交 s2s)。设计见 [docs/SCHEDULE.md](docs/SCHEDULE.md)。
-- ✅ **只读历史面板(T20/T21)**:侧栏入口 + 可并存浮层;host 半边推送变化帧(SSE),面板不轮询;点会话即跳转。
-- 🔲 **待做**:`s2s-etiquette` skill(何时找谁、礼节与汇报规范)。
-- 🔲 **待做**:历史/信箱持久化强度调优;面板单次请求只读 8 个会话、每会话取最后 60 条(`src/host/index.js` 的 `MAX_SESSIONS_PER_REQUEST` / `MESSAGES_PER_SESSION`),而渲染上限是 **全局 400 条**(`src/client/index.js` 的 `FEED_RENDER_LIMIT`)——超出部分需人工翻页。
-- 🔲 **可选项**:与外部标准 A2A agent 互通(需独立网关,本包不做)。
+> 编号取自本仓 `plan/开发计划书-初稿.md` §15 的里程碑 **M0–M5**(每关都有客观退出条件),**不是**上游的编号。上游 `@dpskh/a2a` 是跨机 mesh;本仓的路线是"同宿主 + 可离线投递 + 送达可判定",两者目标不同。
+
+| 里程碑 | 我们建了什么 | 状态 |
+|---|---|---|
+| **M0 · 止血** | `s2s_digest` 回填;`msgId` 落进目标日志(投递可被 grep 验证);唤醒 dormant 会话时补全 `setup`(**不丢 preset 层**) | ✅ |
+| **M1 · 构建正规化** | `pnpm run build` 一条链产出三份产物;`verify-bundle` 逐字节比对 + marker 断言 | ✅ |
+| **M2 · 账本可用** | 持久消息账本替换进程内 200 条 Map;`inboxed → landed → consumed` 由目标日志推导;多源合并(账本 → 会话日志 → 进程内)且**每行标来源**;文案不再无条件说 Delivered | ✅ |
+| **M3 · 账本健壮** | 崩溃恢复(`delivering` 行复位、`dead_letter` 不复活);保留策略;串行化 + CAS 防丢失更新;僵尸行 24h 出路 | ✅ |
+| **M4 · 寻址升级** | lineage 血缘 + 独立工具 `s2s_latest`(交接后找到继任者)。**交接闸(T17)已按裁定移出**——其依赖的事件族在当前宿主 0 命中,属已退役机制 | ✅ |
+| **M5 · 队列与视图** | 退避死信;只读会话历史面板(侧栏 + 浮层),由 host 半边**推送变化帧**驱动**而非轮询** | ✅ |
+
+**当前批次(T20/T21)**:面板从"5s 自己轮询"改为 host 订阅两个进程内事件、每变化推一帧;本轮修掉了精确 SSE 路由缺 `requestBody` 导致请求在处理函数前就失败的问题,以及会话跳转**调了不存在的 `sessions.open`** 的问题。两项均已真机验收。
+
+**与上游的路线差异(三条,不是"我们少了什么")**
+- **可达性**:上游明确"**Live recipients only** —— 接收方不在线即失败,没有离线投递";我们做的是**入信箱 + 可拉起 dormant 会话**,且拉起时保 `preset` 层。
+- **送达语义**:上游有 `delivered`/`failed`/`disconnected`,但**是内存态、不持久**;我们把 **`landed` 变成可由目标日志里的 `msgId` 推导的持久事实**,并把"写进信箱"与"已送达"**分开报**(`AGENTS.md` I1),另外给不可读日志单独一条僵尸出路。
+- **界面**:上游有 Web 协作控制与 `/a2a` 命令面;我们**去掉命令面**,只留**只读**面板——读历史不唤醒会话、不写别人日志(`AGENTS.md` I3)。
+
+**未做**
+- `s2s-etiquette` skill(何时找谁、礼节与汇报规范)。
+- 面板仍需人工翻页:单次请求读 8 个会话、每会话取最后 60 条(`MAX_SESSIONS_PER_REQUEST` / `MESSAGES_PER_SESSION`),渲染上限是**全局** 400 条(`FEED_RENDER_LIMIT`)。
+- 与外部标准 A2A agent 互通(需独立网关,本包不做)。
 
 ## 开发
 
 ```sh
 pnpm install
-pnpm run typecheck     # 0 错
-pnpm run test          # 616 passed / 56 files
-pnpm run build         # 三份产物,见下
+pnpm run typecheck     # G1 · 0 错
+pnpm run test          # 跑一遍,看输出(616 passed / 56 files)
+pnpm run test:gate     # G2 · 同上跑一遍,但按"每个 spec 文件的用例数不得低于基线"判定
+pnpm run build         # G3 · 三份产物,见下
 ```
 
 | 产物 | 来源 | 大小 / SHA256 前 16 位 | 机制 |
@@ -95,6 +112,9 @@ pnpm run build         # 三份产物,见下
 | `lib/s2s-history-host.mjs` | `src/host/index.js` | 16,784 B ／ `9CE328479EFB8A53` | 逐字节复制(**不剥**) |
 
 > 三类产物机制不同,所以**"改注释会不会进产物"因文件而异**:后两者任何注释改动都会进产物。也正因如此,`pnpm run build` 不是只跑 tsdown——还要拼装 `lib/client.js` 并把 host 半边复制过去;只跑 `tsdown` 会重新输出**上一次**的产物。
+
+**G2 为什么不是"不低于某个数"**:旧判据写"不低于 125",而当时套件已经有 616 个用例——**删掉 491 个也照样过**。现在的判据按 `tests/.baseline-g2.json` **逐文件**比对:任何 spec 文件少一个用例、或整个文件消失,都会让 `test:gate` 退出码 1。基线只许通过 `pnpm run test:baseline` 主动重录,重录会留下这份 JSON 的 diff。
+它**测不到**什么:某个 spec 文件用例数不变、但断言被掏空——那只能靠变异测试(注入已知回归,确认套件变红),没有自动化。
 
 ## License
 

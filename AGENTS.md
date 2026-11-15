@@ -67,7 +67,7 @@ pnpm run build   # tsc -p tsconfig.json && tsdown && node scripts/build-history-
 | Gate | Meaning |
 |---|---|
 | G1 | `pnpm run typecheck` → 0 errors |
-| G2 | `pnpm test` → never below the current baseline (125 at M0 entry; 132 after M0) — only ever add |
+| G2 | `pnpm run test:gate` → no spec file below its recorded case count (`tests/.baseline-g2.json`). Use `pnpm test` to see the run; use the gate to judge it. The old form ("never below 125") was passed by all 616 cases even with 491 of them deleted |
 | G3 | `pnpm run build` all green |
 | G4 | Client-half assembly is ACTIVE (failure is silent — verify explicitly) |
 | G5 | Host route returns non-404 |
@@ -78,7 +78,13 @@ pnpm run build   # tsc -p tsconfig.json && tsdown && node scripts/build-history-
 
 - `pnpm test` may fail with `spawn EPERM` under a restricted sandbox (vitest
   spawns children over pipes). That is a sandbox artifact, **not** a code fault —
-  re-run with wider permissions before believing it.
+  re-run with wider permissions before believing it. `test:gate` reports the same
+  condition as exit **2** ("no verdict"), never as a regression.
+- **G2's baseline is data, so it can be regenerated to turn a red gate green.**
+  `pnpm run test:baseline` rewrites `tests/.baseline-g2.json` from the current run;
+  it is for "I added cases on purpose", and the diff of that JSON is the record.
+  What G2 does *not* prove: a spec file that keeps its count but has its
+  assertions emptied still passes. Only mutation testing covers that.
 
 ## 5. Working rules learned the hard way
 

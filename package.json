@@ -60,6 +60,8 @@
     "build:surface": "node scripts/build-history-surface.mjs",
     "typecheck": "tsc --noEmit -p tsconfig.json",
     "test": "vitest run",
+    "test:gate": "node scripts/verify-regression-gate.mjs",
+    "test:baseline": "node scripts/verify-regression-gate.mjs --write-baseline",
     "prepare": "pnpm run build"
   },
   "dependencies": {

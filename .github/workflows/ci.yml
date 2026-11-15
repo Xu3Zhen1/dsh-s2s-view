@@ -36,8 +36,11 @@ jobs:
       - name: Typecheck
         run: pnpm run typecheck
 
-      - name: Test
-        run: pnpm test
+      # G2 is a per-file baseline, not a global "never below N" number: the old
+      # form (125) was passed by the 616-case suite no matter what was deleted.
+      # This step fails on any spec file that shrank or disappeared.
+      - name: Test (G2 regression baseline)
+        run: pnpm run test:gate
 
       - name: Build
         run: pnpm run build
