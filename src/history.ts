@@ -50,6 +50,23 @@ export interface HistoryEntry {
   readonly seq?: number
 }
 
+/**
+ * What one raw session-log scan found, and whether it had to drop anything.
+ *
+ * The shape exists to make **truncation observable**, which is the whole point
+ * of the 0b fix. The previous signature returned a bare array, so a caller could
+ * not tell "the log holds these N deliveries" from "I stopped reading at N" —
+ * and `reconcile` read a truncated list as the complete truth and left every
+ * later delivery `inboxed` forever. `dropped` is the count that could not be
+ * returned; 0 means the scan saw the whole log.
+ */
+export interface LogRead {
+  /** Deliveries returned, oldest first (the log's own order). */
+  readonly entries: readonly HistoryEntry[]
+  /** Deliveries matched but not returned because of {@link LOG_SCAN_LIMIT}. */
+  readonly dropped: number
+}
+
 /** The merged result, plus what the reader must know to trust it. */
 export interface HistoryResult {
   readonly entries: readonly HistoryEntry[]
@@ -60,8 +77,24 @@ export interface HistoryResult {
 /** Bound one read so a slow session cannot stall the tool. */
 const READ_TIMEOUT_MS = 8_000
 
-/** How many entries a session-log scan will return at most. */
-const LOG_SCAN_LIMIT = 200
+/**
+ * How many entries a session-log scan will return at most.
+ *
+ * **This used to be 200, and that silently capped what `reconcile` could ever
+ * see.** The log is append-only, this loop walks it from the front, so "first
+ * 200 deliveries" means every delivery after the 200th is invisible forever —
+ * measured: `b0fed230` held 290 s2s deliveries and `reconcile` reported
+ * `200 deliver(ies) visible`, advancing 0 rows while 90 were right there in the
+ * log. Raising the number alone only moves the cliff, so the read now takes the
+ * **newest** entries and reports whether it had to drop any
+ * ({@link readSessionLog} returns a `LogRead}`).
+ *
+ * Why a cap at all: a session with 20k deliveries must not be fully parsed on
+ * every reconcile tick. Why 5000: larger than any log measured here (max 290)
+ * with room to grow, and a full decode of the biggest one is still single-digit
+ * milliseconds.
+ */
+const LOG_SCAN_LIMIT = 5_000
 
 /**
  * One `user/message` record that carries an s2s header, reduced for display.
@@ -105,17 +138,24 @@ function timeOf(iso: string | undefined): number | undefined {
  * this `msgId`", so the `seq` is returned rather than discarded. One parser, so
  * history and reconcile can never disagree about what a landed delivery is.
  *
+ * Returns the **newest** {@link LOG_SCAN_LIMIT} deliveries, not the oldest. The
+ * log is append-only, so a front-anchored window freezes the reader at the first
+ * N ever written and hides everything after them — which is exactly how 126 rows
+ * became permanently unreachable. Walking backwards keeps the window over the
+ * recent tail, where the deliveries reconcile still needs to judge live.
+ *
  * @param ctx - context carrying `sessionQuery` (optional infrastructure).
  * @param sessionId - the session whose log to read (the **target**).
  * @param timeoutMs - bound on the read; a slow session must not stall a caller.
- * @returns entries found, or `undefined` when the read failed (so the caller can
- *   report "could not read" rather than "nothing there").
+ * @returns the entries found plus how many were dropped, or `undefined` when the
+ *   read failed (so the caller can report "could not read" rather than
+ *   "nothing there").
  */
 export async function readSessionLog(
   ctx: Context,
   sessionId: string,
   timeoutMs = READ_TIMEOUT_MS,
-): Promise<HistoryEntry[] | undefined> {
+): Promise<LogRead | undefined> {
   const query = ctx.get('sessionQuery') as
     | { readSession(id: string): Promise<unknown> }
     | undefined
@@ -141,9 +181,14 @@ export async function readSessionLog(
   const events = (record as { events?: unknown } | undefined)?.events
   if (!Array.isArray(events)) return undefined
 
+  // Walk the log **backwards** and keep the newest LOG_SCAN_LIMIT deliveries.
+  // The forward walk this replaces stopped at the 200th delivery ever written and
+  // made every later one permanently invisible to `reconcile`; reversing keeps
+  // the window on the tail, which is the end that keeps growing.
   const out: HistoryEntry[] = []
-  for (const raw of events) {
-    const event = raw as { type?: unknown; seq?: unknown; time?: unknown; data?: unknown }
+  let dropped = 0
+  for (let index = events.length - 1; index >= 0; index -= 1) {
+    const event = events[index] as { type?: unknown; seq?: unknown; time?: unknown; data?: unknown }
     if (event.type !== 'user/message') continue
     const data = event.data as { content?: unknown; source?: { kind?: unknown } } | undefined
     // Only s2s's own deliveries: a user could paste a message that looks like a
@@ -155,6 +200,12 @@ export async function readSessionLog(
     const lines = text.split('\n')
     const fields = parseHeader(lines[0] ?? '')
     if (fields === undefined) continue
+    if (out.length >= LOG_SCAN_LIMIT) {
+      // Counted, never silently skipped: this number is the difference between
+      // "the log has exactly these deliveries" and "I stopped reading".
+      dropped += 1
+      continue
+    }
     const body = lines.slice(1).join(' ').trim()
     out.push({
       msgId: fields.msgId,
@@ -165,9 +216,11 @@ export async function readSessionLog(
       ...(typeof event.seq === 'number' ? { seq: event.seq } : {}),
       source: 'session-log',
     })
-    if (out.length >= LOG_SCAN_LIMIT) break
   }
-  return out
+  // Restore the log's own order (oldest first) so callers that merge on
+  // `seq`/time keep the same reading direction as before.
+  out.reverse()
+  return { entries: out, dropped }
 }
 
 /**
@@ -225,8 +278,13 @@ export async function readHistory(
   if (logged === undefined) {
     sources.push({ name: 'session-log', ok: false, note: 'no sessionQuery mounted, or the read failed', count: 0 })
   } else {
-    sources.push({ name: 'session-log', ok: true, note: 'read', count: logged.length })
-    merged.push(...logged)
+    // The note must say when the window was hit, or a truncated read is
+    // indistinguishable from a complete one — the defect 0b fixes.
+    const note = logged.dropped === 0
+      ? 'read'
+      : `read (truncated: ${String(logged.dropped)} older deliver(ies) outside the ${String(LOG_SCAN_LIMIT)}-entry window)`
+    sources.push({ name: 'session-log', ok: true, note, count: logged.entries.length })
+    merged.push(...logged.entries)
   }
 
   // 3. In-process memory — last resort, and only what this process saw.

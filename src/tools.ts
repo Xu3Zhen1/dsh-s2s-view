@@ -1053,6 +1053,12 @@ if (clamps.length === 0) {
             const when = new Date(sw.last.at).toISOString()
             lines.push('sweep: armed every ' + Math.round(sw.intervalMs / 1000) + 's; last attempt ' + when
               + ' (' + ageS + 's ago), reconciled=' + sw.last.reconciled + ' expired=' + sw.last.expired
+              // ★ 0a: "reconciled=8" used to describe the same 8 targets every
+              // hour, permanently, because the window never moved. Reporting the
+              // window size and where the next pass starts makes the rotation
+              // checkable from outside instead of inferable from code.
+              + ' window=' + String(sw.last.reconciled) + '/' + String(sw.window)
+              + ' of ' + String(sw.targets) + ' target(s), next from #' + String(sw.nextSweepFrom)
               // ★ T22. `pruned` had NO consumer until this line existed: `tick()` computed
               // it, wrote it into `lastSweep`, and nothing ever read it — the exact
               // "implementation with zero call points" defect this project keeps hitting
@@ -1288,7 +1294,19 @@ if (clamps.length === 0) {
         const detail = [
           'examined=' + result.examined,
           'landed=' + result.landed,
-          'log=' + (result.unreadable ? 'UNREADABLE' : 'readable (' + (result.seenInLog ?? 0) + ' deliver(ies) visible)'),
+          // ★ 0b: "N visible" alone could not distinguish a complete scan from a
+          // truncated one, and reconcile treated the truncated list as the whole
+          // truth — which is how rows whose delivery sat past the window stayed
+          // `inboxed` forever with no visible reason. When the window was hit the
+          // count is printed as well, so the reading says "I stopped early"
+          // instead of implying "that is all there is".
+          'log=' + (result.unreadable
+            ? 'UNREADABLE'
+            : 'readable (' + (result.seenInLog ?? 0) + ' deliver(ies) visible'
+              + ((result.droppedInLog ?? 0) > 0
+                ? ', ' + String(result.droppedInLog) + ' older deliver(ies) OUTSIDE the scan window — raise LOG_SCAN_LIMIT'
+                : '')
+              + ')'),
           // T8-2: the two facts must not be conflated. `cache=` is what the CALLER
           // asked for; `cacheHit`/`logReads` are what the pass actually did. A
           // caller can honour the cache and still miss, so `cache=honoured` was

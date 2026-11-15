@@ -56,7 +56,8 @@
     "tests/tools-self-target.spec.ts": 30,
     "tests/tools-target-policy.spec.ts": 20,
     "tests/tools.spec.ts": 1,
+    "tests/window-limits.spec.ts": 5,
     "tests/zombie.spec.ts": 10
   },
-  "total": 616
+  "total": 621
 }

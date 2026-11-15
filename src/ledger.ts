@@ -315,6 +315,14 @@ interface LogCacheEntry {
   readonly at: number
   /** `undefined` encodes "the read failed" — a negative result, cached too. */
   readonly entries: readonly HistoryEntry[] | undefined
+  /**
+   * Deliveries the scan could not return because of the window.
+   *
+   * Cached alongside the entries: a cache hit must report the same truncation
+   * the read did, or the second call inside the TTL would look complete while
+   * the first one admitted it was not.
+   */
+  readonly dropped: number
 }
 
 /** What one `reconcile()` pass over a target's log changed (and could not). */
@@ -328,6 +336,17 @@ export interface ReconcileResult {
   readonly unreadable: boolean
   /** Deliveries visible in the log, when it was readable. */
   readonly seenInLog?: number
+  /**
+   * Deliveries that exist in the log but fell outside the scan window.
+   *
+   * **This is the field 0b exists for.** `seenInLog` alone could not tell a
+   * caller "the log holds exactly this many" from "I stopped reading at the
+   * limit" — and the old code read a truncated list as the whole truth, so rows
+   * whose delivery sat past the cutoff were never advanced and reported as
+   * merely "not landed yet". Reporting the remainder makes the difference
+   * checkable instead of inferable, and a non-zero value is itself the finding.
+   */
+  readonly droppedInLog?: number
   /**
    * Whether this pass reused a cached log read instead of reading again.
    *
@@ -426,6 +445,16 @@ export class S2sLedger extends Service {
    * whose log cannot be read must not be re-read (and re-warned) on every pass.
    */
   private readonly logCache = new Map<string, LogCacheEntry>()
+
+  /**
+   * Where the next sweep starts in the sorted target list (0a).
+   *
+   * Without this the sweep examined the same first `maxSessionsPerRequest`
+   * targets every hour while the rest were never reached; see `tick()`.
+   * In-memory by design: losing it on restart costs one pass of delay, whereas
+   * persisting it would make scheduler position a fact, which this table is not.
+   */
+  private sweepCursor = 0
 
   /**
    * Auto-sweep timer handle, and the interval it was armed with.
@@ -597,6 +626,17 @@ export class S2sLedger extends Service {
     nextSweepAt?: number
     /** How long a row may stay unreadable before it is declared a zombie. */
     landedDeadlineMs: number
+    /**
+     * Targets that currently hold a row worth reconciling, and the window size.
+     *
+     * Published because 0a is otherwise unverifiable from outside: "the sweep
+     * ran" said nothing about *which* targets it reached, and the old slice made
+     * the answer permanently "the same first N". `nextSweepFrom` is the index the
+     * next pass will start at, so consecutive readings show the window moving.
+     */
+    targets: number
+    window: number
+    nextSweepFrom: number
   } {
     const last = this.lastSweep
     // Due time is derived from the last pass when there was one, otherwise from
@@ -609,7 +649,29 @@ export class S2sLedger extends Service {
       ...(last === undefined ? {} : { last }),
       ...(this.timer === undefined ? {} : { nextSweepAt: base + this.timerIntervalMs }),
       landedDeadlineMs: LEDGER_LIMITS.landedDeadlineMs,
+      targets: this.trackedTargets().length,
+      window: LEDGER_LIMITS.maxSessionsPerRequest,
+      nextSweepFrom: this.sweepCursor,
     }
+  }
+
+  /**
+   * Distinct targets holding at least one row the sweep would examine.
+   *
+   * Extracted so `tick()` and `sweepStatus` answer "how many targets are there?"
+   * from one place; two copies would eventually disagree, and the cursor's wrap
+   * is defined in terms of this count.
+   */
+  private trackedTargets(): string[] {
+    if (this.domain === undefined) return []
+    const targets = new Set<string>()
+    for (const [, row] of this.domain.table(MESSAGES_TABLE).entries()) {
+      if ((TERMINAL_STATUSES as readonly string[]).includes(row.status)) continue
+      if (row.status === 'landed' || row.status === 'consumed') continue
+      if (row.resolvedSessionId === null || row.resolvedSessionId === undefined) continue
+      targets.add(row.resolvedSessionId)
+    }
+    return [...targets].sort()
   }
 
   /**
@@ -639,15 +701,31 @@ export class S2sLedger extends Service {
     // Which targets actually have a row worth advancing? Reconciling every known
     // session would decode logs for sessions this ledger has no stake in, and
     // `maxSessionsPerRequest` bounds a single request for the same reason.
-    const targets = new Set<string>()
-    for (const [, row] of this.domain.table(MESSAGES_TABLE).entries()) {
-      if ((TERMINAL_STATUSES as readonly string[]).includes(row.status)) continue
-      if (row.status === 'landed' || row.status === 'consumed') continue
-      if (row.resolvedSessionId === null || row.resolvedSessionId === undefined) continue
-      targets.add(row.resolvedSessionId)
-    }
+    // **Rotate the window, do not always take the first N (0a).**
+    //
+    // This used to be `[...targets].slice(0, maxSessionsPerRequest)` over a Set
+    // built in table order — a stable order, so the same first 8 targets were
+    // re-reconciled every hour while the rest never were. Measured: 33 targets
+    // held non-terminal rows, 8 were examined, and those 8 happened to be
+    // exactly the ones whose msgIds can never appear in their target logs. A
+    // permanently-unreachable row never leaves the target set, so it occupied a
+    // slot forever and starved the other 25 (233 rows) indefinitely.
+    //
+    // The fix is a **cursor into the sorted target list**, advanced by the number
+    // actually visited. Every target is reached within ceil(n / max) passes no
+    // matter how many of them are stuck, and the cursor *wraps* so a shrinking
+    // set cannot strand it past the end. The cursor is in-memory on purpose: a
+    // restart resets it to 0, which is a bounded delay (one pass) rather than a
+    // permanent one, and persisting it would put scheduler state into a table
+    // the plan calls purely derived.
+    const ordered = this.trackedTargets()
+    const window = LEDGER_LIMITS.maxSessionsPerRequest
+    const start = ordered.length === 0 ? 0 : this.sweepCursor % ordered.length
+    const visited = ordered.length <= window
+      ? ordered
+      : [...ordered.slice(start), ...ordered.slice(0, start)].slice(0, window)
     let reconciled = 0
-    for (const sessionId of [...targets].slice(0, LEDGER_LIMITS.maxSessionsPerRequest)) {
+    for (const sessionId of visited) {
       try {
         // `useCache: false` on purpose. The cache exists to collapse repeated
         // *questions* inside a short window; a scheduled sweep is the opposite —
@@ -660,6 +738,12 @@ export class S2sLedger extends Service {
       } catch (error) {
         this.warn('reconcile', error)
       }
+    }
+    // Advance by what was actually visited, then wrap. A target that throws still
+    // consumed its slot — counting only successes would re-visit it next pass and
+    // re-create the very head-of-line block this cursor exists to remove.
+    if (ordered.length > 0) {
+      this.sweepCursor = (start + visited.length) % ordered.length
     }
     const sweep = await this.expireZombies({ now })
     if (sweep.expired > 0) {
@@ -1372,10 +1456,22 @@ export class S2sLedger extends Service {
     // we are currently inside — the pass would wait on itself and the startup
     // self-check would hang instead of failing loudly.
     //
-    // Enumerate the targets the same way `tick()` does (only sessions this ledger
-    // actually has a stake in, bounded by `maxSessionsPerRequest`) rather than
-    // reconciling every known session: a startup pass must not decode logs for
-    // sessions it holds no rows for.
+    // Enumerate the targets the same way `tick()` enumerates them (only sessions
+    // this ledger actually has a stake in, bounded by `maxSessionsPerRequest`)
+    // rather than reconciling every known session: a startup pass must not decode
+    // logs for sessions it holds no rows for.
+    //
+    // ★ The window below is the **fixed first N, and that is deliberate** — unlike
+    // `tick()`, which rotates. The difference is the schedule, not the code style:
+    // `tick()` runs every hour over a stable order, so a fixed window starves the
+    // same targets forever (measured: 8 of 33 examined, the other 25 never). This
+    // pass runs **once per boot** (`index.ts` calls `recoverInterrupted()` from the
+    // single `open()` chain), so a fixed window costs at most "these targets get
+    // re-judged by the next sweep instead of right now" — a delay, not starvation.
+    // Rotating here would also buy nothing: `sweepCursor` is in-memory and a fresh
+    // process starts it at 0, so reading it at startup always yields the head
+    // anyway — rotation that looks like rotation while changing nothing.
+    // If this ever becomes periodic, it must rotate; see the note in `tick()`.
     const targets = new Set<string>()
     for (const [, row] of [...table.entries()]) {
       if ((TERMINAL_STATUSES as readonly string[]).includes(row.status)) continue
@@ -1505,8 +1601,20 @@ export class S2sLedger extends Service {
     // is a zombie while this one is still decoding the log, and whichever writes
     // last would win on a stale view (the measured lost update).
     return this.serialize(async () => {
-      const entries = fresh ? cached.entries : await readSessionLog(this.ctx, sessionId, LEDGER_LIMITS.reconcileTtlMs)
-      if (!fresh) this.logCache.set(sessionId, { at: now, entries })
+      const logRead = fresh
+        ? { entries: cached.entries, dropped: cached.dropped }
+        : await readSessionLog(this.ctx, sessionId, LEDGER_LIMITS.reconcileTtlMs)
+      if (!fresh) {
+        // ★ Cache the FAILED read too (`entries: undefined`). Dropping it here
+        // made every pass inside `reconcileFailureTtlMs` decode the log again —
+        // the short-TTL recovery design exists precisely because a negative
+        // result IS cached, just briefly. Caught by tests/reconcile.spec.ts,
+        // which is the only place that measures the read count rather than the
+        // outcome.
+        this.logCache.set(sessionId, { at: now, entries: logRead?.entries, dropped: logRead?.dropped ?? 0 })
+      }
+      const entries = logRead?.entries
+      const dropped = logRead?.dropped ?? 0
       const unreadable = entries === undefined
       let examined = 0
       let landed = 0
@@ -1559,7 +1667,7 @@ export class S2sLedger extends Service {
         examined,
         landed,
         unreadable,
-        ...(entries === undefined ? {} : { seenInLog: entries.length }),
+        ...(entries === undefined ? {} : { seenInLog: entries.length, droppedInLog: dropped }),
         // Read-only observability (T8-2). `fresh` is the actual decision this pass
         // made; `logReads` counts the read that only happened when it was not.
         // Both are derived from the pass itself, so neither can drift from what
