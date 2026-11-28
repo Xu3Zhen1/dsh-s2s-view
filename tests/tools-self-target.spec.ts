@@ -44,7 +44,13 @@ const IDLE = 'idle' as const
  */
 function harness(target: string, opts: { state?: string; lifecycle?: boolean; budget?: boolean; resolve?: unknown } = {}) {
   const spies = {
-    deliver: vi.fn(() => (opts.state ?? IDLE) as 'idle' | 'busy' | 'absent'),
+    // `deliver` returns { state, via }; `absent` carries no `via` at all.
+    deliver: vi.fn(() => {
+      const state = opts.state ?? IDLE
+      return state === 'absent'
+        ? { state: 'absent' as const }
+        : { state: state as 'idle' | 'busy', via: 'followup' as const }
+    }),
     record: vi.fn(async () => true),
     markInboxed: vi.fn(async () => undefined),
     queueForDormant: vi.fn(async () => 'resumed' as const),

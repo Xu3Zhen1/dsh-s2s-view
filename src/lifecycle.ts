@@ -301,12 +301,17 @@ export class S2sLifecycleService extends Service {
    *   in the mailbox. `'resumed'` and `'already-live'` must not be merged: the
    *   first means a wake happened, the second means it did not.
    */
-  async queueForDormant(entry: { sessionId: string; from: string; text: string; replyTo?: string; msgId: string }): Promise<S2sQueueOutcome> {
+  async queueForDormant(entry: { sessionId: string; from: string; text: string; replyTo?: string; msgId: string; mode?: 'queue' | 'steer' }): Promise<S2sQueueOutcome> {
     const record: MailboxEntry = {
       msgId: entry.msgId,
       from: entry.from,
       text: entry.text,
       ...(entry.replyTo === undefined ? {} : { replyTo: entry.replyTo }),
+      // Carried through the mailbox so the hand-over at drain time honours the
+      // mode the sender chose while the target was still dormant. Without this
+      // the choice would be lost exactly on the path that has the longest gap
+      // between "sent" and "handed over".
+      ...(entry.mode === undefined || entry.mode === 'queue' ? {} : { mode: entry.mode }),
       createdAt: Date.now(),
     }
     await this.mailbox.enqueue(entry.sessionId, record)
@@ -794,11 +799,12 @@ ${entry.text}`
         continue
       }
       try {
-        if (agent.status === 'idle') {
-          agent.followup(userMessage)
-        } else {
-          agent.inject(userMessage)
-        }
+        // Same rule as the live path (broker.deliver): a busy target is only
+        // injected when the SENDER asked to steer. The default is a follow-up
+        // turn, which wakes the driver and therefore cannot be silently lost.
+        const inject = agent.status !== 'idle' && (entry.mode ?? 'queue') === 'steer'
+        if (inject) agent.inject(userMessage)
+        else agent.followup(userMessage)
       } catch (error) {
         // The claim succeeded, so the row is now sitting in `delivering`. If the
         // hand-over throws and the row is left there, it waits for the next process

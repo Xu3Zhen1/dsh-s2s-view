@@ -12,11 +12,53 @@ import { createUserMessage } from '@deepseek-ai/dsh-llm'
 import { S2sError } from './error.ts'
 import { S2S_MESSAGE_SOURCE } from './source.ts'
 
+/**
+ * How a message should be handed to a **busy** target.
+ *
+ * The distinction is about the SENDER's intent, not the target's state. The old
+ * code inferred one from the other: it injected whenever the target happened to
+ * be mid-turn. Measured over 7 sessions / 1019 deliveries, that branch decided
+ * **443 (43.5%)** of all deliveries — not an edge case — and only 5.6% of those
+ * were even visible to the model within a second (13% took 1-10 minutes, 1% up
+ * to an hour). A sender who meant "here is a job" got "a remark dropped into
+ * whatever you were doing", and nothing said so.
+ *
+ * - `queue` (default) — never inject. A busy target gets an ordinary follow-up
+ *   turn, which `followup()` **wakes** the driver for: the message runs after
+ *   the current turn ends, and it cannot be silently discarded. This matches
+ *   what the scheduler in `schedule.ts` already does ("Busy: do NOT interrupt
+ *   and do NOT drop").
+ * - `steer` — inject into the running turn, claimed at the **next step
+ *   boundary**. Use it when you actually mean to redirect work in progress.
+ *   It carries **no delivery guarantee**: `inject()` is documented as possibly
+ *   missing a step whose batch was already claimed, and as discardable when the
+ *   turn is cancelled or disposed.
+ */
+export type S2sDeliveryMode = 'queue' | 'steer'
+
+/** Every accepted spelling, for validation and for the tool's enum. */
+export const S2S_DELIVERY_MODES = ['queue', 'steer'] as const
+
+/**
+ * `auto` is accepted **only** as a compatibility alias for `steer` — it names
+ * the old implicit behaviour so an existing caller can keep it on purpose
+ * instead of by accident. It is not offered as a default and not documented as
+ * a third semantic: two names for one behaviour is enough.
+ */
+export function normalizeDeliveryMode(value: unknown): S2sDeliveryMode | undefined {
+  if (value === undefined) return 'queue'
+  if (value === 'queue' || value === 'steer') return value
+  if (value === 'auto') return 'steer'
+  return undefined
+}
+
 export interface S2sDeliverInput {
   from: string
   text: string
   msgId: string
   replyTo?: string
+  /** Defaults to `'queue'`; see {@link S2sDeliveryMode}. */
+  mode?: S2sDeliveryMode
 }
 
 export interface S2sBrokerRecord extends S2sDeliverInput {
@@ -25,6 +67,20 @@ export interface S2sBrokerRecord extends S2sDeliverInput {
 }
 
 export type S2sDeliverState = 'idle' | 'busy' | 'absent'
+
+/**
+ * What one `deliver()` actually did.
+ *
+ * `state` is the target's condition; `via` is the hand-over the caller got.
+ * Reporting them separately is the point: "busy" alone used to leave a reader
+ * unable to tell an injected remark from a queued turn, and those differ in
+ * both latency and whether the message is guaranteed to arrive at all.
+ */
+export interface S2sDeliverOutcome {
+  readonly state: S2sDeliverState
+  /** Absent when `state === 'absent'` — nothing was handed to anyone. */
+  readonly via?: 'followup' | 'inject'
+}
 
 export class S2sBroker extends Service {
   static inject = ['agents']
@@ -42,13 +98,21 @@ export class S2sBroker extends Service {
   }
 
   /**
-   * Deliver one message into a live session: idle -> follow-up turn, busy ->
-   * plain context injection. Returns the delivery state; 'absent' means no
-   * live agent (caller should route to the lifecycle/mailbox path).
+   * Deliver one message into a live session.
+   *
+   * An idle target always gets a follow-up turn. For a **busy** target the
+   * caller's {@link S2sDeliveryMode} decides: `queue` (default) still uses a
+   * follow-up turn — it lands after the current turn ends and the driver is
+   * woken for it — while `steer` injects into the running turn at its next
+   * step boundary.
+   *
+   * @returns the target's state and, when something was handed over, how.
+   *   `state === 'absent'` means no live agent (the caller should route to the
+   *   lifecycle/mailbox path).
    */
-  deliver(sessionId: string, input: S2sDeliverInput): S2sDeliverState {
+  deliver(sessionId: string, input: S2sDeliverInput): S2sDeliverOutcome {
     const agent = this.liveAgent(sessionId)
-    if (agent === undefined) return 'absent'
+    if (agent === undefined) return { state: 'absent' }
     // `msgId` goes in the header so it survives into the target's session log:
     // `source` is a constant (`{kind:'dsh-s2s'}`) and carries no id, so before
     // this the id existed only in this process's Map and a delivery could not
@@ -60,10 +124,16 @@ ${input.text}`
       content: [{ type: 'text', text }],
       source: S2S_MESSAGE_SOURCE,
     })
-    if (agent.status === 'idle') agent.followup(userMessage)
-    else agent.inject(userMessage)
+    const busy = agent.status !== 'idle'
+    // ★ Injects ONLY when the sender asked for it. The default queues a real
+    // follow-up turn, which is the one hand-over with a wake and therefore with
+    // a delivery guarantee (see S2sDeliveryMode for the measured cost of the
+    // old "infer the intent from the target's state" rule).
+    const inject = busy && (input.mode ?? 'queue') === 'steer'
+    if (inject) agent.inject(userMessage)
+    else agent.followup(userMessage)
     this.note(sessionId, input)
-    return agent.status === 'idle' ? 'idle' : 'busy'
+    return { state: busy ? 'busy' : 'idle', via: inject ? 'inject' : 'followup' }
   }
 
   /** Recent process-scoped messages for one session (oldest last). */

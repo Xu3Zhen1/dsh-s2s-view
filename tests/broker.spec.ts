@@ -1,25 +1,88 @@
 import { describe, expect, it, vi } from 'vitest'
 import { Context } from '@deepseek-ai/cordis'
-import { S2sBroker } from '../src/broker.ts'
+import { normalizeDeliveryMode, S2S_DELIVERY_MODES, S2sBroker } from '../src/broker.ts'
 
 function fakeAgent(status: string) {
   return { id: 's', status, followup: vi.fn(), inject: vi.fn() } as never
 }
 
 describe('s2s broker', () => {
-  it('delivers idle via followup turn, busy via context inject, absent for unknown', async () => {
+  /**
+   * ★ The default for a BUSY target changed deliberately (2026-11-27).
+   *
+   * The old rule injected whenever the target happened to be mid-turn, which
+   * inferred the SENDER's intent from the TARGET's state. Measured over 7
+   * sessions / 1019 deliveries that branch decided 443 of them (43.5%), and only
+   * 5.6% of those were visible to the model within a second. A `queue` default
+   * is the one hand-over with a wake and therefore with a delivery guarantee.
+   * This case is the specification of that decision — changing it back must be
+   * a deliberate edit here, not a silent regression.
+   */
+  it('defaults a busy target to a woken follow-up turn, injecting only on request', async () => {
     const ctx = new Context()
     const idle = fakeAgent('idle')
     const busy = fakeAgent('busy')
-    ctx.provide('agents', { get: (id: unknown) => String(id) === 'idle' ? idle : String(id) === 'busy' ? busy : undefined } as never)
+    const steering = fakeAgent('busy')
+    ctx.provide('agents', {
+      get: (id: unknown) => String(id) === 'idle'
+        ? idle
+        : String(id) === 'busy'
+          ? busy
+          : String(id) === 'steering'
+            ? steering
+            : undefined,
+    } as never)
     await ctx.plugin(S2sBroker)
     const broker = ctx.get('s2sBroker') as S2sBroker
-    expect(broker.deliver('idle', { from: 'alice', text: 'hi', msgId: 'm1' })).toBe('idle')
+
+    // idle: a follow-up turn either way.
+    expect(broker.deliver('idle', { from: 'alice', text: 'hi', msgId: 'm1' })).toEqual({ state: 'idle', via: 'followup' })
     expect((idle as any).followup).toHaveBeenCalledTimes(1)
     expect((idle as any).inject).not.toHaveBeenCalled()
-    expect(broker.deliver('busy', { from: 'alice', text: 'hi', msgId: 'm2' })).toBe('busy')
-    expect((busy as any).inject).toHaveBeenCalledTimes(1)
-    expect(broker.deliver('ghost', { from: 'alice', text: 'hi', msgId: 'm3' })).toBe('absent')
+
+    // busy + default: STILL a follow-up turn. This is the assertion that would
+    // have failed under the old code, and the one that pins the new default.
+    expect(broker.deliver('busy', { from: 'alice', text: 'hi', msgId: 'm2' })).toEqual({ state: 'busy', via: 'followup' })
+    expect((busy as any).followup).toHaveBeenCalledTimes(1)
+    expect((busy as any).inject).not.toHaveBeenCalled()
+
+    // busy + explicit steer: the ONLY path that injects.
+    expect(broker.deliver('steering', { from: 'alice', text: 'hi', msgId: 'm3', mode: 'steer' })).toEqual({ state: 'busy', via: 'inject' })
+    expect((steering as any).inject).toHaveBeenCalledTimes(1)
+    expect((steering as any).followup).not.toHaveBeenCalled()
+
+    // absent: nothing handed over, so no `via` at all.
+    expect(broker.deliver('ghost', { from: 'alice', text: 'hi', msgId: 'm4' })).toEqual({ state: 'absent' })
+  })
+
+  /**
+   * `steer` on an IDLE target must still use `followup`, not `inject`.
+   *
+   * The contract for `inject()` is "queue model-facing context for the next
+   * pre-step WITHOUT waking the driver" — on an idle agent nothing wakes it, so
+   * an injected message would sit pending indefinitely. Honouring the word
+   * "steer" literally here would turn a request for speed into a lost message.
+   */
+  it('steer never injects into an idle target (inject does not wake it)', async () => {
+    const ctx = new Context()
+    const idle = fakeAgent('idle')
+    ctx.provide('agents', { get: () => idle } as never)
+    await ctx.plugin(S2sBroker)
+    const broker = ctx.get('s2sBroker') as S2sBroker
+    expect(broker.deliver('s', { from: 'a', text: 'x', msgId: 'm1', mode: 'steer' })).toEqual({ state: 'idle', via: 'followup' })
+    expect((idle as any).inject).not.toHaveBeenCalled()
+    expect((idle as any).followup).toHaveBeenCalledTimes(1)
+  })
+
+  /** `auto` is a compatibility alias for `steer`, and garbage is rejected. */
+  it('normalizes mode spellings and rejects anything else', () => {
+    expect(normalizeDeliveryMode(undefined)).toBe('queue')
+    expect(normalizeDeliveryMode('queue')).toBe('queue')
+    expect(normalizeDeliveryMode('steer')).toBe('steer')
+    expect(normalizeDeliveryMode('auto')).toBe('steer')
+    expect(normalizeDeliveryMode('inject')).toBeUndefined()
+    expect(normalizeDeliveryMode('')).toBeUndefined()
+    expect(S2S_DELIVERY_MODES).toEqual(['queue', 'steer'])
   })
 
   it('writes the msgId into the injected header so it survives into the log', async () => {

@@ -9,6 +9,7 @@ import { defineTool } from '@deepseek-ai/dsh-tools'
 import type { ToolDefinition } from '@deepseek-ai/dsh-tools'
 import type { ContentBlock } from '@deepseek-ai/dsh-llm'
 import type { S2sBroker } from './broker.ts'
+import { normalizeDeliveryMode, S2S_DELIVERY_MODES } from './broker.ts'
 import type { S2sDiscoveryService, S2sResolveResult, S2sSessionInfo } from './discovery.ts'
 import { S2sLifecycleService, type S2sRefusedOutcome } from './lifecycle.ts'
 import type { S2sBudget, S2sThreadEntry } from './budget.ts'
@@ -183,12 +184,32 @@ function modelOf(exec: unknown): { provider?: string; model?: string; reasoningE
   }
 }
 
-function sameProjectAsCaller(infos: readonly S2sSessionInfo[], exec: unknown): readonly S2sSessionInfo[] {
+/**
+ * Resolve the caller's project scope, AND the label a reader needs to judge it.
+ *
+ * The label is not decoration. `sameProjectAsCaller` used to return a bare list,
+ * so an empty result printed `No sessions found.` with nothing saying it had
+ * searched **one** workspace. Measured consequence: an agent looking for a
+ * session in another project got that answer, retried the identical query once,
+ * then had to blind-guess `all:true` — four round trips for one lookup, and the
+ * duplicate call was the tell. A scope that is not stated is a scope the reader
+ * has to discover by trial.
+ */
+function resolveScope(
+  infos: readonly S2sSessionInfo[],
+  all: boolean | undefined,
+  exec: unknown,
+): { rows: readonly S2sSessionInfo[]; label: string; narrowed: boolean } {
+  if (all === true) return { rows: infos, label: 'all projects', narrowed: false }
   const callerId = (exec as { agent?: { id?: string } } | undefined)?.agent?.id
-  if (callerId === undefined) return infos
+  if (callerId === undefined) return { rows: infos, label: 'all projects (caller identity unavailable)', narrowed: false }
   const caller = infos.find((info) => info.sessionId === callerId)
-  if (caller === undefined) return infos
-  return infos.filter((info) => info.workspaceDir === caller.workspaceDir)
+  if (caller === undefined) return { rows: infos, label: 'all projects (caller not in the session index)', narrowed: false }
+  return {
+    rows: infos.filter((info) => info.workspaceDir === caller.workspaceDir),
+    label: 'the current project (' + caller.workspaceDir + ')',
+    narrowed: true,
+  }
 }
 
 /**
@@ -372,16 +393,33 @@ export function buildTools(deps: { ctx: Context; broker: S2sBroker; discovery: S
       : ''
     const eligible: Array<{ line: string; info: S2sSessionInfo }> = []
     const tagged: Array<{ line: string; info: S2sSessionInfo }> = []
+    // ★ Count what the policy removes, per class. Dropping rows silently made
+    // an incomplete list read as a complete one: measured, `all:true` alone
+    // returned 99 rows while 177 archived/subagent rows existed unseen. A
+    // reader who cannot see the subtraction cannot tell a short list from a
+    // filtered one, so the count is part of the answer.
+    let hiddenArchived = 0
+    let hiddenSubagent = 0
     for (const s of infos) {
       const cls = discovery.classifyTarget(s.sessionId, s.origin, filter.state === 'available' ? filter.ids : undefined)
       const line = (s.title ?? '(untitled)') + '  [' + shortId(s.sessionId) + ']  ' + s.state + (cls === 'archived' ? '  [archived]' : cls === 'subagent' ? '  [subagent]' : cls === 'unknown' ? '  [origin-unknown]' : '')
       const row = { line, info: s }
       if (cls === 'eligible') eligible.push(row)
-      else if (cls === 'archived' && args.include_archived === true) tagged.push(row)
-      else if (cls === 'subagent' && args.include_subagents === true) tagged.push(row)
-      else if (cls === 'unknown') tagged.push(row)
+      else if (cls === 'archived') {
+        if (args.include_archived === true) tagged.push(row)
+        else hiddenArchived += 1
+      } else if (cls === 'subagent') {
+        if (args.include_subagents === true) tagged.push(row)
+        else hiddenSubagent += 1
+      } else if (cls === 'unknown') tagged.push(row)
     }
-    return { rows: [...eligible, ...tagged], note }
+    const hidden: string[] = []
+    if (hiddenArchived > 0) hidden.push(String(hiddenArchived) + ' archived')
+    if (hiddenSubagent > 0) hidden.push(String(hiddenSubagent) + ' subagent')
+    const hiddenNote = hidden.length === 0
+      ? ''
+      : ' [' + hidden.join(' + ') + ' session(s) hidden by policy — pass include_archived / include_subagents to show them]'
+    return { rows: [...eligible, ...tagged], note: note + hiddenNote }
   }
   return [
     defineTool({
@@ -395,11 +433,15 @@ export function buildTools(deps: { ctx: Context; broker: S2sBroker; discovery: S
       output: OUTPUT,
       execute: async function(args, exec) {
         const infos = await discovery.list()
-        const scoped = args.all === true ? infos : sameProjectAsCaller(infos, exec)
-        const live = scoped.filter(function(s) { return s.state !== 'dormant' })
+        const scope = resolveScope(infos, args.all, exec)
+        const live = scope.rows.filter(function(s) { return s.state !== 'dormant' })
         const { rows, note } = applyTargetPolicyToList(live, args)
-        if (rows.length === 0) return { text: 'No live sessions.' + note }
-        return { text: rows.map(function(r) { return r.line }).join('\n') + note }
+        // The scope is always named, so an empty answer cannot be mistaken for
+        // "there are none anywhere". `s2s_sessions` lists dormant rows too, and
+        // is the tool to reach for when this returns nothing.
+        const scopeNote = ' [searched: ' + scope.label + (scope.narrowed ? '; pass all:true to search every project' : '') + ']'
+        if (rows.length === 0) return { text: 'No live sessions in ' + scope.label + '.' + scopeNote + note }
+        return { text: rows.map(function(r) { return r.line }).join('\n') + note + scopeNote }
       },
     }),
     defineTool({
@@ -414,13 +456,20 @@ export function buildTools(deps: { ctx: Context; broker: S2sBroker; discovery: S
       output: OUTPUT,
       execute: async function(args, exec) {
         const allInfos = await discovery.list()
-        const scoped = args.all === true ? allInfos : sameProjectAsCaller(allInfos, exec)
-        const sessions = (args.query === undefined || args.query.length === 0)
-          ? scoped
-          : scoped.filter(function(s) { const needle = (args.query as string).toLowerCase(); return (s.title ?? '').toLowerCase().includes(needle) || s.sessionId.toLowerCase().includes(needle) || s.workspaceDir.toLowerCase().includes(needle) })
+        const scope = resolveScope(allInfos, args.all, exec)
+        const query = args.query === undefined || args.query.length === 0 ? undefined : (args.query as string)
+        const sessions = query === undefined
+          ? scope.rows
+          : scope.rows.filter(function(s) { const needle = query.toLowerCase(); return (s.title ?? '').toLowerCase().includes(needle) || s.sessionId.toLowerCase().includes(needle) || s.workspaceDir.toLowerCase().includes(needle) })
         const { rows, note } = applyTargetPolicyToList(sessions, args)
-        if (rows.length === 0) return { text: 'No sessions found.' + note }
-        return { text: rows.map(function(r) { const s = r.info; return r.line + '  ws=' + s.workspaceDir + (s.lastActivity === undefined ? '' : '  last=' + new Date(s.lastActivity).toISOString()) }).join('\n') + note }
+        // ★ An empty result must say WHERE it looked. `No sessions found.` used
+        // to be indistinguishable from "none exist anywhere", so a cross-project
+        // lookup returned it, the caller retried the same call, then guessed
+        // `all:true` — three wasted round trips that all looked like progress.
+        const what = query === undefined ? 'sessions' : 'sessions matching "' + query + '"'
+        const scopeNote = ' [searched: ' + scope.label + (scope.narrowed ? '; pass all:true to search every project' : '') + ']'
+        if (rows.length === 0) return { text: 'No ' + what + ' in ' + scope.label + '.' + scopeNote + note }
+        return { text: rows.map(function(r) { const s = r.info; return r.line + '  ws=' + s.workspaceDir + (s.lastActivity === undefined ? '' : '  last=' + new Date(s.lastActivity).toISOString()) }).join('\n') + note + scopeNote }
       },
     }),
     // T16 reachability: `latest_of` needs a TOOL, not just a service method.
@@ -467,6 +516,11 @@ export function buildTools(deps: { ctx: Context; broker: S2sBroker; discovery: S
         text: { type: 'string', required: true, description: 'Message text.' },
         reply_to: { type: 'string', description: 'Optional context label for the receiver.' },
         from: { type: 'string', description: 'Optional sender label (defaults to your agent id).' },
+        mode: {
+          type: 'string',
+          enum: ['queue', 'steer'],
+          description: 'How to hand the message to a session that is MID-TURN. "queue" (default) gives it an ordinary follow-up turn that runs after the current turn ends - the driver is woken, so it cannot be lost. "steer" injects into the running turn at its next step boundary: faster, but it carries NO delivery guarantee (a cancelled turn can discard it) and the target sees it as a remark inside its current task, not as a new task. An idle target always gets a follow-up turn either way.',
+        },
       },
       output: OUTPUT,
       // T29 (review must-fix 2): the self refusal is a real `S2sError` thrown by
@@ -497,6 +551,12 @@ export function buildTools(deps: { ctx: Context; broker: S2sBroker; discovery: S
             const verdict = discovery.targetPolicyVerdict(resolved)
             if (verdict !== undefined) throw new S2sError(verdict.message, verdict.code)
             const from = args.from ?? String(exec.agent?.id ?? 'unknown')
+            // Validated once, here, so BOTH delivery paths receive the same value
+            // and a typo cannot silently fall back to the default.
+            const mode = normalizeDeliveryMode(args.mode)
+            if (mode === undefined) {
+              throw new S2sError('Refused: mode must be one of ' + S2S_DELIVERY_MODES.join(' / ') + ' (got ' + JSON.stringify(args.mode) + ').', 'S2S_INVALID_MESSAGE')
+            }
             const msgId = 'm-' + Date.now() + '-' + Math.random().toString(36).slice(2, 8)
             // Item ①/④: a fallback match must be visible on the receipt, and this is
             // the receipt where it matters most — delivering to a session chosen by
@@ -576,7 +636,8 @@ export function buildTools(deps: { ctx: Context; broker: S2sBroker; discovery: S
                       : 'The claim was lost to a concurrent writer, so this attempt does not own the row.'
                 return { text: 'NOT delivered: the ledger refused to hand over "' + labelOf(resolved) + '" (' + claim.reason + '). ' + why + callerNote + (warn === undefined ? '' : '\n[s2s-budget] ' + warn) }
               }
-              const state = broker.deliver(resolved.sessionId, { from: from, text: args.text, msgId: msgId, ...(args.reply_to === undefined ? {} : { replyTo: args.reply_to }) })
+              const delivered = broker.deliver(resolved.sessionId, { from: from, text: args.text, msgId: msgId, ...(args.reply_to === undefined ? {} : { replyTo: args.reply_to }), ...(mode === undefined ? {} : { mode: mode }) })
+              const state = delivered.state
               // `absent` means no live agent was there after all — the message was
               // handed to nobody, so the ledger must keep it `queued`. Marking it
               // `inboxed` on `absent` would report an acceptance that never happened,
@@ -602,11 +663,20 @@ export function buildTools(deps: { ctx: Context; broker: S2sBroker; discovery: S
               if (state === 'absent') {
                 return { text: 'NOT delivered: "' + labelOf(resolved) + '" resolved but had no live agent (broker state=absent), so the message reached nobody (left queued).' + callerNote + (warn === undefined ? '' : '\n[s2s-budget] ' + warn) }
               }
-              const how = state === 'idle' ? 'as a follow-up turn' : 'by context injection (the target was mid-turn)'
+              // ★ Say what the hand-over MEANS, not just that it happened. The old
+              // line said `state=busy` and left the reader to discover, by waiting,
+              // whether the message would be seen in a second or in an hour — and
+              // whether it could be dropped at all. Those are different promises:
+              // a follow-up turn is woken for and cannot be discarded; an injected
+              // remark is claimed at the next step boundary and CAN be dropped with
+              // a cancelled turn.
+              const how = delivered.via === 'inject'
+                ? 'by context injection into the running turn (claimed at its next step boundary — NO delivery guarantee: a cancelled turn can discard it)'
+                : 'as a follow-up turn (the driver is woken for it; it runs after the current turn ends)'
               return { text: 'Handed to "' + labelOf(resolved) + '"' + matchNote + ' ' + how + ' — state=' + state + '. This means the agent accepted it, NOT that it is in the target\'s log yet; that is what s2s_reconcile (or s2s_history) confirms.' + callerNote + (warn === undefined ? '' : '\n[s2s-budget] ' + warn) }
             }
             if (lifecycle === undefined) return { text: '"' + labelOf(resolved) + '" is dormant and no lifecycle is configured; use s2s_resume with autoResume=allow to wake it.' + callerNote }
-            const outcome = await lifecycle.queueForDormant({ sessionId: resolved.sessionId, from: from, text: args.text, msgId: msgId, ...(args.reply_to === undefined ? {} : { replyTo: args.reply_to }) })
+            const outcome = await lifecycle.queueForDormant({ sessionId: resolved.sessionId, from: from, text: args.text, msgId: msgId, ...(args.reply_to === undefined ? {} : { replyTo: args.reply_to }), ...(mode === undefined ? {} : { mode: mode }) })
             if (typeof outcome === 'object' && outcome.kind === 'refused') {
               // T30 (review: refusal results must survive the queueForDormant
               // boundary): the lifecycle returns EVERY refused msgId with its

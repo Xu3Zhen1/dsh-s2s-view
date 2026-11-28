@@ -20,6 +20,15 @@ export interface MailboxEntry {
   readonly text: string
   /** Optional project message reference this entry replies to. */
   readonly replyTo?: string
+  /**
+   * Hand-over mode chosen by the sender; see `S2sDeliveryMode`.
+   *
+   * Optional because entries written before this field existed must keep
+   * loading, and `undefined` therefore means `'queue'` — the safe default,
+   * which is also what those entries got in practice whenever the target was
+   * idle at drain time.
+   */
+  readonly mode?: 'queue' | 'steer'
   /** Enqueue epoch ms. */
   readonly createdAt: number
 }

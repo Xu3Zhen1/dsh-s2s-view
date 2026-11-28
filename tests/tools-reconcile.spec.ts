@@ -312,7 +312,7 @@ describe('T9 wording honesty (I1) and sweep observability', () => {
     const { ctx } = await harness({ events: [] })
     const defs = buildTools({
       ctx,
-      broker: { deliver: vi.fn(() => 'absent' as const), history: vi.fn(() => [] as any[]) },
+      broker: { deliver: vi.fn(() => ({ state: 'absent' as const })), history: vi.fn(() => [] as any[]) },
       discovery: { list: vi.fn(async () => [] as any[]), resolve: vi.fn(async () => ({ kind: 'ok', sessionId: 'sess-1', title: 'a', state: 'live-idle', workspaceDir: 'ws' }) as any),
         archivedFilterState: vi.fn(() => ({ state: 'available', ids: [] as string[] })),
       targetPolicyVerdict: vi.fn(() => undefined),

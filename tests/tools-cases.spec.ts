@@ -5,7 +5,7 @@ import { buildTools } from '../src/tools.ts'
 type Tool = { name: string; execute: (args: any, exec: any) => Promise<{ text: string }> | { text: string } }
 
 function makeTools(overrides: Record<string, any> = {}) {
-  const broker = { deliver: vi.fn(() => 'idle' as const), history: vi.fn(() => [] as any[]), ...(overrides.broker ?? {}) }
+  const broker = { deliver: vi.fn(() => ({ state: 'idle' as const, via: 'followup' as const })), history: vi.fn(() => [] as any[]), ...(overrides.broker ?? {}) }
   const discovery = {
     list: vi.fn(async () => [] as any[]),
     resolve: vi.fn(async () => ({ kind: 'ok', sessionId: 'sess-1', title: 'a', state: 'live-idle', workspaceDir: 'ws' }) as any),
@@ -47,7 +47,11 @@ describe('s2s tools execution', () => {
   it('s2s_peers none', async () => {
     const { by } = makeTools()
     const out = await by('s2s_peers').execute({}, {})
-    expect(out.text).toBe('No live sessions.')
+    // The scope is now named, so an empty answer cannot be read as "none exist
+    // anywhere" — that ambiguity is what caused the duplicate/retry pattern.
+    expect(out.text).toContain('No live sessions in ')
+    expect(out.text).toContain('[searched: ')
+    expect(out.text).not.toContain('pass all:true')
   })
   it('s2s_sessions lists with lastActivity', async () => {
     const { by } = makeTools({ discovery: { list: vi.fn(async () => [
@@ -63,7 +67,8 @@ describe('s2s tools execution', () => {
   it('s2s_sessions empty', async () => {
     const { by } = makeTools()
     const out = await by('s2s_sessions').execute({}, {})
-    expect(out.text).toBe('No sessions found.')
+    expect(out.text).toContain('No sessions in ')
+    expect(out.text).toContain('[searched: ')
   })
   it('s2s_peers defaults to the caller project only', async () => {
     const { by } = makeTools({ discovery: { list: vi.fn(async () => [
@@ -99,7 +104,10 @@ describe('s2s tools execution', () => {
       targetPolicyVerdict: vi.fn(() => undefined),
       classifyTarget: vi.fn((id: string, origin?: string) => (origin === 'subagent' ? 'subagent' : origin !== undefined ? 'unknown' : 'eligible')),} })
     const scoped = await by('s2s_sessions').execute({ query: 'beta' }, { agent: { id: 'sess-a' } })
-    expect(scoped.text).toBe('No sessions found.')
+    // Named scope + an explicit hint. `No sessions found.` was the exact reading
+    // that made a cross-project lookup look like an absence.
+    expect(scoped.text).toContain('No sessions matching "beta" in the current project (proj-a)')
+    expect(scoped.text).toContain('pass all:true to search every project')
     const all = await by('s2s_sessions').execute({ query: 'beta', all: true }, { agent: { id: 'sess-a' } })
     expect(all.text).toContain('beta')
   })
@@ -125,7 +133,7 @@ describe('s2s tools execution', () => {
     expect(out.text).toContain('Multiple sessions')
   })
   it('s2s_message live delivers via broker', async () => {
-    const deliver = vi.fn(() => 'busy' as const)
+    const deliver = vi.fn(() => ({ state: 'busy' as const, via: 'followup' as const }))
     const { by } = makeTools({ broker: { deliver, history: vi.fn(() => []) } })
     const out = await by('s2s_message').execute({ name: 'a', text: 'hi' }, { agent: { id: 'y' } })
     expect(deliver).toHaveBeenCalledTimes(1)

@@ -47,7 +47,14 @@ async function harness(opts: { deliver?: 'idle' | 'busy' | 'absent'; state?: str
   disposers.push(async () => { await ledger.close(); await ctx.fiber.dispose() })
 
   const broker = {
-    deliver: vi.fn(() => (opts.deliver ?? 'idle') as 'idle' | 'busy' | 'absent'),
+    // `deliver` now returns { state, via } so a reader can tell an injected
+    // remark from a queued turn; the absent case carries no `via` at all.
+    deliver: vi.fn(() => {
+      const state = opts.deliver ?? 'idle'
+      return state === 'absent'
+        ? { state: 'absent' as const }
+        : { state: state as 'idle' | 'busy', via: 'followup' as const }
+    }),
     history: vi.fn(() => [] as any[]),
   }
   const discovery = {
