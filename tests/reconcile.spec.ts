@@ -99,6 +99,80 @@ describe('S2sLedger.reconcile (T7)', () => {
     expect(row2).toMatchObject({ msgId: 'm-2', status: 'landed', landedSeq: 512 })
   })
 
+  /**
+   * ★ A row the target never claimed must not sit at `inboxed` forever.
+   *
+   * Measured 2026-11-29 (gochat `1696f9ef`): a `followup` waits in the target's
+   * `agent.inbox.nextTurn`, and turns came and went without consuming two of
+   * them — the log moved on, those msgIds were never written. Before this bound
+   * both rows stayed `inboxed` indefinitely, which every reader (and
+   * `s2s_status`) reports as "still in flight".
+   *
+   * The bound is a LOG OFFSET (`inboxedAt` vs the log's newest `seq`), not a
+   * clock, so anyone can recompute the judgement from the same log.
+   *
+   * Both sides are asserted: past the bound it must convert with an auditable
+   * reason, and within the bound it must stay `inboxed` — a criterion that
+   * converted everything would be as useless as one that converted nothing.
+   */
+  it('★ converts a row the target skipped, and leaves a merely-pending row alone', async () => {
+    // The control log moves: a row is inboxed at one seq and later judged
+    // against a much newer one.
+    const control = { fails: false, events: [s2sRecord(10, 'other')] as readonly unknown[] }
+    const { ledger } = await harness({ control })
+
+    // `m-pending` is inboxed while the log stands at seq 10. No read happens at
+    // hand-over (that would cost an extra decode and break T8-2's "one read per
+    // pass"); the anchor is established by the first pass that looks.
+    await ledger.record({ msgId: 'm-pending', from: 'alice', to: 'sess-1', text: 'p' })
+    await ledger.markInboxed('m-pending', 'sess-1')
+    expect((await ledger.get('m-pending'))!.inboxedAt ?? null).toBeNull()
+    await ledger.reconcile('sess-1', { useCache: false })
+    expect((await ledger.get('m-pending'))!.inboxedAt).toBe(10)
+    expect((await ledger.get('m-pending'))!.status).toBe('inboxed')
+
+    // Inside the bound: the log has advanced a little, nothing was claimed.
+    control.events = [s2sRecord(10, 'other'), s2sRecord(10 + LEDGER_LIMITS.skipWhenLogAdvancePast - 1, 'later')]
+    const insideBound = await ledger.reconcile('sess-1', { useCache: false })
+    expect(insideBound).toMatchObject({ examined: 1, landed: 0, skipped: 0 })
+    expect((await ledger.get('m-pending'))!.status).toBe('inboxed')
+
+    // Past the bound: still absent, and the log has run far beyond the anchor.
+    control.events = [s2sRecord(10, 'other'), s2sRecord(10 + LEDGER_LIMITS.skipWhenLogAdvancePast, 'later')]
+    const pastBound = await ledger.reconcile('sess-1', { useCache: false })
+    expect(pastBound).toMatchObject({ examined: 1, landed: 0, skipped: 1 })
+
+    const skipped = (await ledger.get('m-pending'))!
+    expect(skipped.status).toBe('legacy_unverifiable')
+    // Auditable: the reason names the offset and the bound, not merely "skipped".
+    expect(skipped.lastError).toContain('the target log advanced')
+    expect(skipped.lastError).toContain(String(LEDGER_LIMITS.skipWhenLogAdvancePast))
+    // A skip is NOT a landing.
+    expect(skipped.landedSeq).toBeNull()
+    // Terminal: a later pass must not re-judge or revive it.
+    expect(TERMINAL_STATUSES).toContain(skipped.status)
+  })
+
+  it('★ never judges a row that carries no inboxedAt anchor (no guess without evidence)', async () => {
+    // Rows written before the field existed have no anchor. Converting them
+    // would be inventing evidence — the log is not evidence that they were
+    // skipped, only that we never recorded where they started.
+    const control = { fails: false, events: [s2sRecord(10, 'other')] as readonly unknown[] }
+    const { ledger } = await harness({ control })
+    await ledger.record({ msgId: 'm-old', from: 'alice', to: 'sess-1', text: 'x' })
+    await ledger.markInboxed('m-old', 'sess-1')
+    // Simulate a pre-field row: clear the anchor through the ledger's own write.
+    const row = (await ledger.get('m-old'))!
+    await (ledger as unknown as { putIfUnchanged: (r: number, next: unknown) => Promise<boolean> })
+      .putIfUnchanged(row.revision ?? 0, { ...row, inboxedAt: null })
+
+    control.events = [s2sRecord(10, 'other'), s2sRecord(10 + LEDGER_LIMITS.skipWhenLogAdvancePast * 3, 'later')]
+    const result = await ledger.reconcile('sess-1', { useCache: false })
+
+    expect(result).toMatchObject({ examined: 1, landed: 0, skipped: 0 })
+    expect((await ledger.get('m-old'))!.status).toBe('inboxed')
+  })
+
   it('★ leaves a row inboxed when its msgId is NOT in the (readable) log', async () => {
     // `inboxed` means s2s handed it over; `landed` means it is in the target's
     // log. A readable log without the record is evidence it has not landed — and

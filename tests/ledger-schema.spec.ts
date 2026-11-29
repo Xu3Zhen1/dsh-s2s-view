@@ -203,6 +203,10 @@ describe('ledger domain spec (T4)', () => {
       retryBackoffMaxMs: 60 * 1000,
       // T19: how often the lifecycle looks for due retries.
       retryIntervalMs: 30 * 1000,
+      // 2026-11-29: how far the target log may advance past a handed-over row
+      // before it is judged skipped. A LOG OFFSET, not a clock, so the
+      // judgement is recomputable from the same log (see the constant's docs).
+      skipWhenLogAdvancePast: 2000,
     })
     // The invariant behind the shorter failure TTL, asserted rather than implied.
     expect(LEDGER_LIMITS.reconcileFailureTtlMs).toBeLessThan(LEDGER_LIMITS.reconcileTtlMs)

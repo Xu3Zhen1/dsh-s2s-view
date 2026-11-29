@@ -87,6 +87,31 @@ export const LEDGER_LIMITS = {
   reconcileFailureTtlMs: 500,
   /** Sessions reconciled in one request. */
   maxSessionsPerRequest: 8,
+  /**
+   * How far the target log may advance past a handed-over row before that row is
+   * judged **skipped** rather than still pending.
+   *
+   * ★ Why a log-offset bound and not a wall clock (measured 2026-11-29): a
+   * `followup` message lands in the target's `agent.inbox.nextTurn`, which is
+   * drained by whichever turn the host starts next — and ONE TURN DOES NOT
+   * CONSUME ONE MESSAGE. On gochat `1696f9ef` across 57 turns, 16 turns consumed
+   * more than one message (one consumed nine), 23 consumed exactly one and 18
+   * consumed none; two messages queued at 12:22Z and 12:27Z were never consumed
+   * while the session went on for another 12 minutes' worth of steps. A clock
+   * deadline would have to guess how busy the target is. A log offset does not:
+   * "the log has moved N records past me and I am still not in it" is a fact
+   * anyone can recompute from the same log, and it is immune to how long turns
+   * happen to take.
+   *
+   * 2000 is chosen against the measured shape, not for roundness: the same
+   * session wrote ~140 records in 139 s of active work, so 2000 records is
+   * roughly 30 min of that session's chattiest stretch — far past every observed
+   * legitimate wait (max observed 41.6 min of WALL time were turns that were
+   * themselves writing thousands of records), and far short of the 19-minute
+   * silent stall where nothing was written at all. The bound only fires when the
+   * log is still being written, so a genuinely stalled session never trips it.
+   */
+  skipWhenLogAdvancePast: 2000,
   /** Fallback thaw for a handover gate left frozen by a crashed roll. */
   rollTimeoutMs: 600000,
   /** Longest message body stored; longer text is truncated and flagged. */
@@ -186,6 +211,19 @@ export const messageRecordSchema = z.object({
    * and a zombie row would never reach its deadline.
    */
   unreadableSince: z.number().nullish(),
+  /**
+   * The target log's high-water `seq` at the moment this row became `inboxed`.
+   *
+   * This is the anchor for the skip judgement: a row that was handed over when
+   * the log stood at N and is still absent from it after the log has moved
+   * `skipWhenLogAdvancePast` records was never claimed by a turn. Comparing
+   * against a recorded offset rather than a clock makes the judgement
+   * recomputable from the same log by anyone.
+   *
+   * `nullish` on purpose: rows written before this field existed carry no
+   * anchor, and an unanchored row is never judged (see `reconcile`).
+   */
+  inboxedAt: z.number().nullish(),
 })
 
 /** One ledger row. */

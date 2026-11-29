@@ -1385,9 +1385,17 @@ if (clamps.length === 0) {
           : result.landed === 0
             ? 'Read the session log for "' + label + '": ' + result.examined + ' tracked row(s) examined, none newly landed.'
             : 'Advanced ' + result.landed + ' of ' + result.examined + ' tracked row(s) for "' + label + '" to landed.'
+        // ★ A skip is neither a landing nor a pending wait, and must not be
+        // folded into either count. Before this line the two facts were
+        // indistinguishable in the output: a row the target had skipped looked
+        // exactly like one still queued (both "examined, not landed").
+        const skipNote = result.skipped > 0
+          ? ' ' + result.skipped + ' of them were judged SKIPPED (the target log moved past them without ever carrying their msgId), so they are now legacy_unverifiable and will not land.'
+          : ''
         const detail = [
           'examined=' + result.examined,
           'landed=' + result.landed,
+          'skipped=' + result.skipped,
           // ★ 0b: "N visible" alone could not distinguish a complete scan from a
           // truncated one, and reconcile treated the truncated list as the whole
           // truth — which is how rows whose delivery sat past the window stayed
@@ -1410,7 +1418,7 @@ if (clamps.length === 0) {
           'cacheHit=' + (result.cacheHit ? 'hit' : 'miss'),
           'logReads=' + result.logReads,
         ]
-        return { text: head + '\n' + detail.join('  ') }
+        return { text: head + skipNote + '\n' + detail.join('  ') }
       },
     }),
     defineTool({

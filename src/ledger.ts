@@ -332,6 +332,15 @@ export interface ReconcileResult {
   readonly examined: number
   /** Rows advanced to `landed` with a `landedSeq`. */
   readonly landed: number
+  /**
+   * Rows judged **skipped** this pass and moved to `legacy_unverifiable`.
+   *
+   * A skip is NOT a delivery, so it is counted separately from `landed`: folding
+   * it in would overstate what happened (I1). Reported because the alternative —
+   * a row silently changing status — is the failure mode this whole pass exists
+   * to remove: before it, "skipped" and "still queued" printed identically.
+   */
+  readonly skipped: number
   /** True when the target's log could not be read at all. */
   readonly unreadable: boolean
   /** Deliveries visible in the log, when it was readable. */
@@ -1106,6 +1115,13 @@ export class S2sLedger extends Service {
       }
       if (row.status === 'inboxed' || row.status === 'landed' || row.status === 'consumed') return
       if ((TERMINAL_STATUSES as readonly string[]).includes(row.status)) return
+      // Stamp the log's current high-water mark BEFORE the row becomes
+      // `inboxed`. ★ This used to read the log here, which cost an extra decode
+      // per hand-over and broke the invariant that a reconcile pass reads a
+      // target log at most once (six T8-2 cases measured exactly that, expected
+      // 1 read, got 2). The anchor is therefore established WITHOUT a read: it
+      // is filled in by the first `reconcile` pass that looks at this row (see
+      // there). An unanchored row is never judged — no read, no guess.
       await this.putIfUnchanged(row.revision ?? 0, {
         ...row,
         status: 'inboxed',
@@ -1618,12 +1634,25 @@ export class S2sLedger extends Service {
       const unreadable = entries === undefined
       let examined = 0
       let landed = 0
+      // Rows judged skipped this pass. Reported separately from `landed`: a skip
+      // is NOT a delivery, and a caller that added it into the landing count
+      // would overstate what happened (I1).
+      let skippedRows = 0
       const table = domain.table(MESSAGES_TABLE)
       // The `seq` of the log record that carries each msgId, which is exactly what
       // `landedSeq` means.
       const seqByMsgId = new Map<string, number>()
       for (const entry of entries ?? []) {
         if (entry.msgId !== undefined && entry.seq !== undefined) seqByMsgId.set(entry.msgId, entry.seq)
+      }
+      // ★ The log's own high-water mark, for the skip judgement below. Taken
+      // from the same read that failed to find the msgId, so the comparison is
+      // "this row against the log as it was when we looked", not two samples
+      // stitched together. `undefined` when the read carries no seq at all — in
+      // that case the row is left alone rather than judged on a missing number.
+      let newestSeq: number | undefined
+      for (const entry of entries ?? []) {
+        if (entry.seq !== undefined && (newestSeq === undefined || entry.seq > newestSeq)) newestSeq = entry.seq
       }
 
       // Re-read every row inside the pass: a cached iteration taken before the
@@ -1643,7 +1672,58 @@ export class S2sLedger extends Service {
         }
         const seq = seqByMsgId.get(row.msgId)
         if (seq === undefined) {
-          // Readable log, no matching record: the delivery has not landed *yet*.
+          // Readable log, no matching record. Two very different facts hide
+          // behind that, and until now both printed as "still inboxed":
+          //
+          //   (a) it has not been consumed YET — the target's next turn has not
+          //       picked it up, which is normal and bounded (a `followup` waits
+          //       in `agent.inbox.nextTurn`);
+          //   (b) it was SKIPPED — turns came and went, the log moved on, and
+          //       this message was never claimed. Measured on gochat `1696f9ef`
+          //       (2026-11-29): two messages sat in `nextTurn` while the session
+          //       ran on, and the host never consumed them. Without a bound they
+          //       stay `inboxed` forever and every reader treats them as pending.
+          //
+          // The bound is a LOG OFFSET, not a clock: "how far has the log moved
+          // past me" is recomputable from the same log and does not depend on
+          // how long a target's turns happen to take. A genuinely stalled
+          // session writes nothing, so it never trips this — the row stays a
+          // legitimate wait, which is exactly the exclusion `expireZombies`
+          // already makes for an unreadable log.
+          //
+          // The anchor is the row's own `inboxedAt`. If it has none (rows
+          // written before this field existed), the row is left alone: there is
+          // no anchor, so no honest judgement — never a guess.
+          const anchor = row.inboxedAt
+          // ★ No anchor yet: establish it from THIS pass's read and judge next
+          // time. That keeps the "at most one log read per pass" invariant that
+          // six T8-2 cases measure, while still giving the row an anchor that
+          // means something: the log's high-water mark at the first pass that
+          // actually looked. An unreadable log leaves it null, so no judgement
+          // is ever made on a number we did not observe.
+          if ((anchor === undefined || anchor === null) && newestSeq !== undefined) {
+            await this.putIfUnchanged(revision, { ...row, inboxedAt: newestSeq, updatedAt: now })
+            continue
+          }
+          if (
+            anchor !== undefined && anchor !== null
+            && newestSeq !== undefined
+            && newestSeq - anchor >= LEDGER_LIMITS.skipWhenLogAdvancePast
+          ) {
+            const skipped = await this.putIfUnchanged(revision, {
+              ...row,
+              status: 'legacy_unverifiable',
+              lastError: 'skipped: the target log advanced '
+                + (newestSeq - anchor) + ' record(s) past this row\'s inboxedAt seq '
+                + anchor + ' (bound ' + LEDGER_LIMITS.skipWhenLogAdvancePast
+                + ') without ever carrying this msgId. The message was handed over '
+                + 'but never claimed by a turn, so it will not land.',
+              unreadableSince: null,
+              updatedAt: now,
+            })
+            if (skipped) skippedRows += 1
+            continue
+          }
           // Clear any stale unreadable marker — the log is readable now.
           if (row.unreadableSince !== null && row.unreadableSince !== undefined) {
             await this.putIfUnchanged(revision, { ...row, unreadableSince: null, updatedAt: now })
@@ -1666,6 +1746,7 @@ export class S2sLedger extends Service {
         sessionId,
         examined,
         landed,
+        skipped: skippedRows,
         unreadable,
         ...(entries === undefined ? {} : { seenInLog: entries.length, droppedInLog: dropped }),
         // Read-only observability (T8-2). `fresh` is the actual decision this pass
