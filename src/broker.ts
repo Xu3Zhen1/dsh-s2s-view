@@ -183,6 +183,22 @@ ${input.text}`
     }
   }
 
+  /**
+   * Pending input for a session **by id**, for `s2s_status`.
+   *
+   * Public because the same reading must be available outside a delivery: the
+   * receipt reports the depth at hand-over, but a reader asking "what is stuck
+   * on that target right now" has no receipt to look at. Returns `undefined`
+   * when the session has no live agent (nothing to read — NOT zero) or when the
+   * inbox is unreadable; the caller must keep those two apart from `{0,0}`.
+   */
+  pendingFor(sessionId: string): { live: boolean, pending?: { nextTurn: number, nextStep: number } } {
+    const agent = this.liveAgent(sessionId)
+    if (agent === undefined) return { live: false }
+    const pending = this.readPendingInbox(agent)
+    return pending === undefined ? { live: true } : { live: true, pending }
+  }
+
   /** Recent process-scoped messages for one session (oldest last). */
   history(sessionId: string, opts: { limit?: number } = {}): S2sBrokerRecord[] {
     const limit = opts.limit ?? 50

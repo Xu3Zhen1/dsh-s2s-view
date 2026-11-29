@@ -116,6 +116,50 @@ describe('s2s broker', () => {
   })
 
   /**
+   * ★ `pendingFor` keeps "no live agent" apart from "0 pending".
+   *
+   * `s2s_status` renders this next to the durable mailbox count, and the whole
+   * reason that line exists (2026-11-29) is that a session with two messages
+   * genuinely queued still printed `mailbox = 0`. Collapsing "no agent to read"
+   * into `{0,0}` would rebuild the same defect one level down.
+   */
+  it('★ pendingFor distinguishes no-live-agent, unreadable, and a real count', async () => {
+    const ctx = new Context()
+    const live = {
+      id: 's',
+      status: 'busy',
+      followup: vi.fn(),
+      inject: vi.fn(),
+      inbox: { nextTurn: [{}, {}, {}], nextStep: [] },
+    } as never
+    const noInbox = { id: 's', status: 'idle', followup: vi.fn(), inject: vi.fn() } as never
+    const hostile = {
+      id: 's',
+      status: 'busy',
+      followup: vi.fn(),
+      inject: vi.fn(),
+      get inbox(): never { throw new Error('no inbox') },
+    } as never
+    ctx.provide('agents', {
+      get: (id: unknown) => String(id) === 'live'
+        ? live
+        : String(id) === 'noinbox'
+          ? noInbox
+          : String(id) === 'hostile' ? hostile : undefined,
+    } as never)
+    await ctx.plugin(S2sBroker)
+    const broker = ctx.get('s2sBroker') as S2sBroker
+
+    // A real count.
+    expect(broker.pendingFor('live')).toEqual({ live: true, pending: { nextTurn: 3, nextStep: 0 } })
+    // Live but nothing readable: said so, and NOT reported as a count.
+    expect(broker.pendingFor('noinbox')).toEqual({ live: true })
+    expect(broker.pendingFor('hostile')).toEqual({ live: true })
+    // No such live agent: distinct from both of the above.
+    expect(broker.pendingFor('ghost')).toEqual({ live: false })
+  })
+
+  /**
    * `steer` on an IDLE target must still use `followup`, not `inject`.
    *
    * The contract for `inject()` is "queue model-facing context for the next

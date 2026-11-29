@@ -1018,7 +1018,28 @@ if (clamps.length === 0) {
             // handed to a live agent waits in that agent's `inbox.nextTurn` and
             // is not counted here at all.
             lines.push('mailbox: ' + id + ' = ' + queued + ' message(s) waiting in the s2s mailbox.'
-              + ' This does NOT count input already handed to a live agent — that waits in the target\'s own inbox.nextTurn, which only a delivery receipt (`pendingInbox`) reports.')
+              + ' This does NOT count input already handed to a live agent — that waits in the target\'s own inbox.nextTurn (see the next line).')
+            // ★ The OTHER queue, on the same surface (2026-11-29). Without this
+            // line a reader saw `mailbox = 0` while messages genuinely sat in the
+            // target's `inbox.nextTurn` — the exact mismatch that had a session
+            // reported as healthy while two deliveries were stuck. Three states,
+            // never collapsed: no live agent (nothing to read — NOT zero),
+            // unreadable (no verdict), and a real count.
+            const inbox = typeof broker.pendingFor === 'function'
+              ? broker.pendingFor(id)
+              // A broker without this method (an older build, or a test double)
+              // is "no reading", never "0 pending" — the same distinction the
+              // unreadable branch below makes. Reading a missing capability as a
+              // healthy zero is the defect this whole line exists to avoid.
+              : { live: true as const }
+            if (!inbox.live) {
+              lines.push('inbox: ' + id + ' = no live agent, so there is no target inbox to read. This is NOT "0 pending".')
+            } else if (inbox.pending === undefined) {
+              lines.push('inbox: ' + id + ' = NOT READABLE (the live agent exposes no readable inbox). This is NOT "0 pending".')
+            } else {
+              lines.push('inbox: ' + id + ' = ' + inbox.pending.nextTurn + ' queued turn(s) + ' + inbox.pending.nextStep + ' next-step item(s) waiting on the target itself.'
+                + ' A queued turn is consumed by whatever turn the host starts next — NOT one message per turn.')
+            }
           }
         }
 
