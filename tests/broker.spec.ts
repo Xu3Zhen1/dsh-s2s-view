@@ -56,6 +56,66 @@ describe('s2s broker', () => {
   })
 
   /**
+   * ★ `pendingInbox` reports the TARGET's own waiting input, and its absence
+   * must never be rendered as `0`.
+   *
+   * Why this criterion exists (measured 2026-11-29, gochat `1696f9ef`): a
+   * `followup` lands in the target's `agent.inbox.nextTurn`, which is drained by
+   * whatever turn the host starts next — and one turn does NOT consume one
+   * message. Across 57 turns that session consumed 0, 1 or up to 9 messages
+   * each, and one message queued at 12:22:20Z was still unconsumed nine minutes
+   * later while a sibling queued a minute earlier had landed. So a receipt that
+   * only promises "it runs after the current turn" states more than is known.
+   *
+   * Both sides are asserted on purpose: a readable inbox must yield real counts,
+   * and an unreadable one must yield NO field at all (an absent count rendered
+   * as `0` is the "0 means two things" defect this repo has fixed twice).
+   */
+  it('reports the target inbox depth, and omits it entirely when unreadable', async () => {
+    const ctx = new Context()
+    // Two messages already waiting, then this delivery makes three.
+    const nextTurn: unknown[] = [{}, {}]
+    const withInbox = {
+      id: 's',
+      status: 'busy',
+      followup: vi.fn(function () { nextTurn.push({}) }),
+      inject: vi.fn(),
+      inbox: { get nextTurn() { return nextTurn }, get nextStep() { return [] } },
+    } as never
+    // A stub that exposes nothing: the older shape, and the shape of a test double.
+    const withoutInbox = fakeAgent('busy')
+    // A property that throws must degrade the same way, not crash the delivery.
+    const hostile = {
+      id: 's',
+      status: 'busy',
+      followup: vi.fn(),
+      inject: vi.fn(),
+      get inbox(): never { throw new Error('inbox unavailable') },
+    } as never
+    ctx.provide('agents', {
+      get: (id: unknown) => String(id) === 'withinbox'
+        ? withInbox
+        : String(id) === 'noinbox'
+          ? withoutInbox
+          : String(id) === 'hostile' ? hostile : undefined,
+    } as never)
+    await ctx.plugin(S2sBroker)
+    const broker = ctx.get('s2sBroker') as S2sBroker
+
+    // Readable: the count is real, and it is read AFTER the hand-over (2 -> 3).
+    expect(broker.deliver('withinbox', { from: 'alice', text: 'hi', msgId: 'm10' }))
+      .toEqual({ state: 'busy', via: 'followup', pendingInbox: { nextTurn: 3, nextStep: 0 } })
+
+    // Unreadable: the field is ABSENT — not zero, and not a thrown delivery.
+    expect(broker.deliver('noinbox', { from: 'alice', text: 'hi', msgId: 'm11' }))
+      .toEqual({ state: 'busy', via: 'followup' })
+    expect(broker.deliver('hostile', { from: 'alice', text: 'hi', msgId: 'm12' }))
+      .toEqual({ state: 'busy', via: 'followup' })
+    expect((withoutInbox as any).followup).toHaveBeenCalledTimes(1)
+    expect((hostile as any).followup).toHaveBeenCalledTimes(1)
+  })
+
+  /**
    * `steer` on an IDLE target must still use `followup`, not `inject`.
    *
    * The contract for `inject()` is "queue model-facing context for the next

@@ -80,6 +80,24 @@ export interface S2sDeliverOutcome {
   readonly state: S2sDeliverState
   /** Absent when `state === 'absent'` — nothing was handed to anyone. */
   readonly via?: 'followup' | 'inject'
+  /**
+   * How much input is still waiting in the target's own inbox AFTER this
+   * hand-over — `agent.inbox.nextTurn` plus `agent.inbox.nextStep`.
+   *
+   * ★ Why this is reported at all (measured 2026-11-29): a `followup` message
+   * goes into `nextTurn`, which is drained by whichever turn the host next
+   * starts — and one turn does NOT consume one message. Measured on gochat
+   * `1696f9ef`: 57 turns consumed 0, 1 or as many as 9 messages each, and one
+   * message queued at 12:22:20Z was still unconsumed nine minutes later while a
+   * sibling queued a minute earlier had landed. So "handed over" and "will be
+   * consumed by the next turn" are different facts, and before this field the
+   * receipt could only promise the first.
+   *
+   * Absent when the target exposes no readable inbox — absence must never be
+   * rendered as `0` (that is the "0 means two things" defect this repo has
+   * fixed twice already).
+   */
+  readonly pendingInbox?: { readonly nextTurn: number, readonly nextStep: number }
 }
 
 export class S2sBroker extends Service {
@@ -133,7 +151,36 @@ ${input.text}`
     if (inject) agent.inject(userMessage)
     else agent.followup(userMessage)
     this.note(sessionId, input)
-    return { state: busy ? 'busy' : 'idle', via: inject ? 'inject' : 'followup' }
+    // Read AFTER the hand-over, so the number describes what is still waiting
+    // (and therefore includes this message when it queued rather than injected).
+    // Guarded per-call: a target whose inbox cannot be read yields NO field,
+    // never a fabricated zero.
+    const pendingInbox = this.readPendingInbox(agent)
+    return {
+      state: busy ? 'busy' : 'idle',
+      via: inject ? 'inject' : 'followup',
+      ...(pendingInbox === undefined ? {} : { pendingInbox }),
+    }
+  }
+
+  /**
+   * The target's own pending-input counts, or `undefined` when unreadable.
+   *
+   * Deliberately total: any shape mismatch (older host, stub agent, a property
+   * that throws) degrades to `undefined`, because the caller renders absence as
+   * "not reported" and a wrong number here would be read as a healthy queue.
+   */
+  private readPendingInbox(agent: Agent): { nextTurn: number, nextStep: number } | undefined {
+    try {
+      const inbox = agent.inbox as { nextTurn?: readonly unknown[], nextStep?: readonly unknown[] } | undefined
+      if (inbox === undefined || inbox === null) return undefined
+      const nextTurn = inbox.nextTurn
+      const nextStep = inbox.nextStep
+      if (!Array.isArray(nextTurn) || !Array.isArray(nextStep)) return undefined
+      return { nextTurn: nextTurn.length, nextStep: nextStep.length }
+    } catch {
+      return undefined
+    }
   }
 
   /** Recent process-scoped messages for one session (oldest last). */

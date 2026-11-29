@@ -583,7 +583,7 @@ describe('s2s schedule service', () => {
     // (a) The id does not exist ⇒ UNKNOWN, and the "0 waiting" wording is absent.
     const missing = await run({ kind: 'not-found', name: 'x', candidates: [], totalCandidates: 42 },
       { session_id: 'nonexistent-session-00000000' })
-    expect(missing).toContain('queue: nonexistent-session-00000000 = UNKNOWN')
+    expect(missing).toContain('mailbox: nonexistent-session-00000000 = UNKNOWN')
     expect(missing).toContain('NOT "0 waiting"')
     expect(missing).not.toContain('nonexistent-session-00000000 = 0 message(s) waiting')
 
@@ -592,13 +592,13 @@ describe('s2s schedule service', () => {
     //     UNKNOWN would satisfy (a) and look correct.
     const real = await run({ kind: 'ok', sessionId: 'sess-real', state: 'live', workspaceDir: 'w', matchedBy: 'exact', targetClass: 'eligible' },
       { session_id: 'sess-real' })
-    expect(real).toContain('queue: sess-real = 0 message(s) waiting.')
-    expect(real).not.toContain('queue: sess-real = UNKNOWN')
+    expect(real).toContain('mailbox: sess-real = 0 message(s) waiting in the s2s mailbox.')
+    expect(real).not.toContain('mailbox: sess-real = UNKNOWN')
     // And `queuedCount` must actually have been consulted for the real id — the
     // count above must not be a literal.
     queuedCount.mockResolvedValueOnce(3)
     const counted = await run({ kind: 'ok', sessionId: 'sess-real', state: 'live', workspaceDir: 'w', matchedBy: 'exact', targetClass: 'eligible' },
       { session_id: 'sess-real' })
-    expect(counted).toContain('queue: sess-real = 3 message(s) waiting.')
+    expect(counted).toContain('mailbox: sess-real = 3 message(s) waiting in the s2s mailbox.')
   })
 })

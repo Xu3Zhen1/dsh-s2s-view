@@ -673,7 +673,18 @@ export function buildTools(deps: { ctx: Context; broker: S2sBroker; discovery: S
               const how = delivered.via === 'inject'
                 ? 'by context injection into the running turn (claimed at its next step boundary — NO delivery guarantee: a cancelled turn can discard it)'
                 : 'as a follow-up turn (the driver is woken for it; it runs after the current turn ends)'
-              return { text: 'Handed to "' + labelOf(resolved) + '"' + matchNote + ' ' + how + ' — state=' + state + '. This means the agent accepted it, NOT that it is in the target\'s log yet; that is what s2s_reconcile (or s2s_history) confirms.' + callerNote + (warn === undefined ? '' : '\n[s2s-budget] ' + warn) }
+              // ★ A follow-up turn is drained by whatever turn the host starts
+              // next, and one turn does NOT consume one message: measured on
+              // gochat `1696f9ef` (2026-11-29) 57 turns consumed 0, 1 or up to 9
+              // messages each, and one message queued at 12:22:20Z was still
+              // unconsumed 9 min later while a sibling queued a minute earlier
+              // had landed. So the receipt must not leave the reader believing
+              // "it will run next turn". Absence of the count is reported as
+              // "not readable" — never as 0.
+              const pending = delivered.pendingInbox === undefined
+                ? ' Waiting input in the target inbox: NOT READABLE (this host exposes no inbox, so "it will run next" is unverified).'
+                : ' Waiting input in the target inbox now: ' + delivered.pendingInbox.nextTurn + ' queued turn(s) + ' + delivered.pendingInbox.nextStep + ' next-step item(s). A queued turn is consumed by whatever turn the host starts next — that is NOT one message per turn.'
+              return { text: 'Handed to "' + labelOf(resolved) + '"' + matchNote + ' ' + how + ' — state=' + state + '.' + pending + ' This means the agent accepted it, NOT that it is in the target\'s log yet; that is what s2s_reconcile (or s2s_history) confirms.' + callerNote + (warn === undefined ? '' : '\n[s2s-budget] ' + warn) }
             }
             if (lifecycle === undefined) return { text: '"' + labelOf(resolved) + '" is dormant and no lifecycle is configured; use s2s_resume with autoResume=allow to wake it.' + callerNote }
             const outcome = await lifecycle.queueForDormant({ sessionId: resolved.sessionId, from: from, text: args.text, msgId: msgId, ...(args.reply_to === undefined ? {} : { replyTo: args.reply_to }), ...(mode === undefined ? {} : { mode: mode }) })
@@ -955,12 +966,21 @@ if (clamps.length === 0) {
           }
         }
 
-        // Queue depth is the one per-session number that needs no ledger: the
-        // mailbox is on disk, so it is honest even on a storage-less host.
+        // ★★ RENAMED `queue` → `mailbox` (2026-11-29). The old name read as
+        // "messages this session has waiting", but it counts only OUR durable
+        // mailbox — the one the dormant path writes and `drain()` empties. Once
+        // a live target is handed a message, it leaves that mailbox and sits in
+        // the TARGET's own `agent.inbox.nextTurn`, which this line never counted.
+        // Measured on gochat: a session with 2 messages genuinely queued in
+        // `nextTurn` still printed `queue: … = 0 message(s) waiting`. Two
+        // different queues sharing one name is the same "0 means two things"
+        // defect this block already guards against — so the name now says which
+        // queue it is, and the target-inbox numbers are reported by the delivery
+        // receipt (`pendingInbox`) where they are actually observable.
         //
         // ★★ BUT "0" MUST NOT MEAN TWO THINGS (G9, measured on the live host
         // 2026-10-26): `queuedCount(id)` does no existence check, so
-        //     queue: nonexistent-session-00000000 = 0 message(s) waiting.
+        //     mailbox: nonexistent-session-00000000 = 0 message(s) waiting.
         // rendered identically to a real session with an empty queue. "Nothing
         // waiting" and "there is no such session" are the same shape again.
         // When the caller named a session explicitly, resolve it first and say
@@ -977,24 +997,28 @@ if (clamps.length === 0) {
               // fabricated 0 (the very defect this block exists to prevent).
               const resolved = await resolve(undefined, args.session_id)
               if (resolved.kind === 'err') {
-                lines.push('queue: ' + id + ' = UNKNOWN — ' + resolved.reason
+                lines.push('mailbox: ' + id + ' = UNKNOWN — ' + resolved.reason
                   + ' This is NOT "0 waiting".')
                 continue
               }
               if (resolved.kind === 'not-found') {
-                lines.push('queue: ' + id + ' = UNKNOWN — searched '
+                lines.push('mailbox: ' + id + ' = UNKNOWN — searched '
                   + String(resolved.totalCandidates ?? 0) + ' sessions, this id matches none.'
                   + ' This is NOT "0 waiting": a non-existent id has no queue to read.')
                 continue
               }
               if (resolved.kind === 'ambiguous') {
-                lines.push('queue: ' + id + ' = UNKNOWN — this id matches several sessions.'
+                lines.push('mailbox: ' + id + ' = UNKNOWN — this id matches several sessions.'
                   + ' This is NOT "0 waiting".')
                 continue
               }
             }
             const queued = await lifecycle.queuedCount(id)
-            lines.push('queue: ' + id + ' = ' + queued + ' message(s) waiting.')
+            // Say which queue, because there IS another one: input already
+            // handed to a live agent waits in that agent's `inbox.nextTurn` and
+            // is not counted here at all.
+            lines.push('mailbox: ' + id + ' = ' + queued + ' message(s) waiting in the s2s mailbox.'
+              + ' This does NOT count input already handed to a live agent — that waits in the target\'s own inbox.nextTurn, which only a delivery receipt (`pendingInbox`) reports.')
           }
         }
 
