@@ -2,7 +2,9 @@
 
 > 一个 cordis 插件,让**同一台宿主上的多个 DSH session 互相对话**——按**会话名(标题)**点名即可,并支持**拉起已结束(静止)的 session**。
 
-> **本仓 = `dsh-s2s-view`**,是 `dsh-s2s` 的二次开发主干。包名**仍叫 `dsh-s2s`**且不打算改（client 半边按包名装配，改名会静默失败，见 `AGENTS.md` §3）；上游是 `@dpskh/a2a`，`dsh-s2s` 这个名字由 `dc57073 rebrand` 而来，不是上游的名字。所以见到 `dsh-s2s` 请理解为**这个 fork 的包名**，见到 `dsh-s2s-view` 才是仓库/工作区。
+> **本仓 = `dsh-s2s-view`**，是 **`ashuai/dsh-s2s` 的 GitHub fork**（fork 于 2026-09-28），也是本项目的二次开发主干。包名**仍叫 `dsh-s2s`**且不打算改（client 半边按包名装配，改名会静默失败，见 `AGENTS.md` §3）——它**与父仓同名**。所以：见到 `dsh-s2s` 是**包名**（也是父仓名），见到 `dsh-s2s-view` 才是**本仓/本工作区**。
+>
+> **代码来源**是另一层，别和 fork 关系混了：本仓的 git 历史从 `@dpskh/a2a` 的 main 快照开始（`e1a17e8`，tag `vendor-base`），`dc57073 feat!: rebrand dsh-s2s` 发生在 **fork 之前**的历史里。⚠️ fork 关系只写在 GitHub 的仓库元数据里，**不进 git 历史、也不进任何文件**——用 `git log`／grep 搜 `ashuai` 会得到 0 命中，那个 0 **不能**用来推断"没有父仓"。
 
 **起点是 a2a,现在不是 a2a 了**:本仓从 `@dpskh/a2a` 的 main 快照起步(tag `vendor-base`),随后在 `0ebc697` 做了 `refactor!: rewrite as a lean, independent same-host s2s plugin`,**整层去掉继承来的 hub + WebSocket mesh**,改成进程内 broker 直投(**零 TCP 端口、零 WS、零重连**),只保留它的一条习语:空闲→`followup`、忙碌→`inject`。此后加的都是 a2a 没有的东西——持久账本、可判定的送达语义、dormant 拉起、只读历史面板。
 
