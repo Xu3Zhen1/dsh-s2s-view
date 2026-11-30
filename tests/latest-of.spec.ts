@@ -1,5 +1,8 @@
 import { describe, expect, it, vi } from 'vitest'
 import { Context } from '@deepseek-ai/cordis'
+import { tmpdir } from 'node:os'
+import { join } from 'node:path'
+import { randomUUID } from 'node:crypto'
 import { S2sDiscoveryService } from '../src/discovery.ts'
 import { buildTools } from '../src/tools.ts'
 
@@ -49,7 +52,17 @@ async function mount(options: {
   } as never)
   if (options.archived !== undefined) ctx.provide('workspaceRegistry', { archivedSessionIds: options.archived } as never)
   if (options.lineage !== undefined) ctx.provide('s2sLineage', options.lineage as never)
-  await ctx.plugin(S2sDiscoveryService)
+  // ★ Isolation, not convenience (2026-11-30). `S2sDiscoveryService` defaults its
+  // title cache to `~/.dsh/s2s/title-cache.json` — the file the RUNNING plugin
+  // uses. Without this argument every case here reads and writes that real file,
+  // and since the cache trusts an entry for 24 h, a fixture id such as `a` that a
+  // previous run stored there answers later runs with the wrong title. Measured:
+  // the production cache held `a -> x`, so `resolve('原型')` reported "No session
+  // named 原型" and listed `x [a]` while this file's fixtures said `a -> 原型`.
+  // A per-mount temp file keeps the cache under test from being shared state.
+  await ctx.plugin(S2sDiscoveryService, {
+    cachePath: join(tmpdir(), 's2s-latest-of-' + randomUUID() + '.json'),
+  })
   return ctx.get('s2sDiscovery') as S2sDiscoveryService
 }
 

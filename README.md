@@ -2,6 +2,8 @@
 
 > 一个 cordis 插件,让**同一台宿主上的多个 DSH session 互相对话**——按**会话名(标题)**点名即可,并支持**拉起已结束(静止)的 session**。
 
+> **本仓 = `dsh-s2s-view`**,是 `dsh-s2s` 的二次开发主干。包名**仍叫 `dsh-s2s`**且不打算改（client 半边按包名装配，改名会静默失败，见 `AGENTS.md` §3）；上游是 `@dpskh/a2a`，`dsh-s2s` 这个名字由 `dc57073 rebrand` 而来，不是上游的名字。所以见到 `dsh-s2s` 请理解为**这个 fork 的包名**，见到 `dsh-s2s-view` 才是仓库/工作区。
+
 **起点是 a2a,现在不是 a2a 了**:本仓从 `@dpskh/a2a` 的 main 快照起步(tag `vendor-base`),随后在 `0ebc697` 做了 `refactor!: rewrite as a lean, independent same-host s2s plugin`,**整层去掉继承来的 hub + WebSocket mesh**,改成进程内 broker 直投(**零 TCP 端口、零 WS、零重连**),只保留它的一条习语:空闲→`followup`、忙碌→`inject`。此后加的都是 a2a 没有的东西——持久账本、可判定的送达语义、dormant 拉起、只读历史面板。
 
 > ★ 术语提醒:`REPOSITORY.md` 仍写 "trimmed fork",`0ebc697` 写的是 "independent ... plugin"。**两种说法都指同一段历史**,只是口径不同(代码来源 vs 当前形态)。若你只读 README,以本节为准。

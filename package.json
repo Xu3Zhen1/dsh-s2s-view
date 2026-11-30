@@ -1,8 +1,8 @@
 {
   "name": "dsh-s2s",
   "private": true,
-  "description": "Independent same-host session-to-session interconnection for the DeepSeek Harness. In-process broker delivery, name (title) addressing, dormant-session wake, durable mailbox, anti-loop budget. Inspired by @dpskh/a2a injection idiom; no hub or network mesh.",
-  "version": "0.4.0-s2s.13",
+  "description": "[view fork] Independent same-host session-to-session interconnection for the DeepSeek Harness. In-process broker delivery, name (title) addressing, dormant-session wake, durable mailbox, anti-loop budget. Inspired by @dpskh/a2a injection idiom; no hub or network mesh. The package name stays `dsh-s2s`; the repository and this fork are `dsh-s2s-view`.",
+  "version": "0.4.0-s2s-view.15",
   "type": "module",
   "main": "lib/index.js",
   "types": "lib/types/index.d.ts",
