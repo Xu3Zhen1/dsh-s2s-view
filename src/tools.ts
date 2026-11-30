@@ -503,7 +503,16 @@ export function buildTools(deps: { ctx: Context; broker: S2sBroker; discovery: S
         if (anchor.kind === 'err') return { text: anchor.reason }
         if (anchor.kind !== 'ok') return { text: displayResolve(anchor) }
         const current = args.current
-        const result = await discovery.resolveLatestOf(labelOf(anchor), current === undefined ? {} : { current: current })
+        // ★ Pass the anchor's ID, not just its title (2026-11-30). `resolve()`
+        // above already produced an id; re-anchoring by title threw that away and
+        // made the anchor the only mutable input in the path — a session renamed
+        // after the caller read `s2s_sessions` no longer matches its old title,
+        // and two sessions sharing a title resolve to whichever one the corpus
+        // happens to order first. The id cannot move.
+        const result = await discovery.resolveLatestOf(labelOf(anchor), {
+          ...(current === undefined ? {} : { current: current }),
+          anchorSessionId: anchor.sessionId,
+        })
         return { text: renderLatestOf(result, args.name ?? args.session_id ?? '', anchor.sessionId) }
       },
     }),

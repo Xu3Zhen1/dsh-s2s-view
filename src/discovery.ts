@@ -659,7 +659,7 @@ export class S2sDiscoveryService extends Service {
    * @param options.current - exclude this session id from the result (the
    *   "resolve to some OTHER member" case).
    */
-  async resolveLatestOf(name: string | undefined, options: { readonly current?: string } = {}): Promise<S2sLatestOfResult> {
+  async resolveLatestOf(name: string | undefined, options: { readonly current?: string, readonly anchorSessionId?: string } = {}): Promise<S2sLatestOfResult> {
     const filter = this.archivedFilterState()
     if (filter.state !== 'available') {
       // T30's fail-closed rule: an unavailable policy is not "no archived sessions".
@@ -667,6 +667,41 @@ export class S2sDiscoveryService extends Service {
     }
     const archivedIds = filter.ids
     const classify = (info: S2sSessionInfo): S2sTargetClass => this.classifyTarget(info.sessionId, info.origin, archivedIds, info.headerUnproven)
+
+    const infos = await this.collect()
+
+    // ★★ ANCHOR BY ID WHEN ONE IS SUPPLIED (2026-11-30).
+    //
+    // The anchor used to be found by matching the *title*. That made the anchor
+    // the one thing in this whole path that could move: a session renamed after
+    // the caller read `s2s_sessions` no longer matches its old title, and a
+    // title shared by two sessions in different lineages matches the wrong one.
+    // Measured on this workspace: the audit session was renamed from
+    // 「独立审计会话故障排查」 to 「独立审计会话复核与故障排查」 mid-conversation, while its
+    // id never changed. `s2s_latest` already resolves the anchor through the
+    // normal `resolve()` path one frame up — so the id is right there, and
+    // throwing it away to search by title again re-introduced the instability
+    // that path exists to avoid.
+    //
+    // `anchorSessionId` is preferred whenever present. The title path stays for
+    // callers that only have a title (and for the existing tests), and is
+    // unchanged when no id is given. A supplied id that is NOT in the corpus is a
+    // named miss — never a silent fallback to the title, which would answer a
+    // question nobody asked and report success for it.
+    const requestedId = options.anchorSessionId === undefined ? undefined : normalizeId(options.anchorSessionId)
+    if (requestedId !== undefined) {
+      const byAnchorId = infos.find(info => normalizeId(info.sessionId) === requestedId)
+      if (byAnchorId === undefined) {
+        return {
+          kind: 'not-found',
+          name: name ?? '',
+          reason: 'anchor-not-found',
+          candidates: [],
+          totalCandidates: infos.length,
+        }
+      }
+      return this.latestOfLineage(byAnchorId, name ?? '', classify, infos, options.current)
+    }
 
     const needle = name?.trim().toLowerCase()
     if (needle === undefined || needle.length === 0) return { kind: 'not-found', name: name ?? '', reason: 'empty-name', candidates: [] }
@@ -677,11 +712,28 @@ export class S2sDiscoveryService extends Service {
     // Anchor the lineage on a member we can already name. This deliberately does
     // NOT try prefix matching: a `latest_of` that silently anchored on an
     // approximation would search the wrong lineage and report success.
-    const infos = await this.collect()
     const anchor = infos.find(info => info.title?.trim().toLowerCase() === needle)
     if (anchor === undefined) {
       return { kind: 'not-found', name: requested, reason: 'anchor-not-found', candidates: approxCandidates(infos, needle), totalCandidates: infos.length }
     }
+    return this.latestOfLineage(anchor, requested, classify, infos, options.current)
+  }
+
+  /**
+   * Trace one anchor's lineage and pick the newest eligible rankable member.
+   *
+   * Split out of `resolveLatestOf` when the anchor became an id rather than a
+   * title: the anchoring decision and the lineage walk are separate concerns, and
+   * keeping them in one function forced every anchor source through the same
+   * title-shaped hole.
+   */
+  private async latestOfLineage(
+    anchor: S2sSessionInfo,
+    requested: string,
+    classify: (info: S2sSessionInfo) => S2sTargetClass,
+    infos: readonly S2sSessionInfo[],
+    current: string | undefined,
+  ): Promise<S2sLatestOfResult> {
 
     const lineage = this.ctx.get('s2sLineage') as S2sLineageLike | undefined
     if (lineage === undefined || typeof lineage.resolve !== 'function') {
@@ -699,7 +751,7 @@ export class S2sDiscoveryService extends Service {
     const unrankable: string[] = []
     const notInCorpus: string[] = []
     for (const memberId of trace.memberIds) {
-      if (options.current !== undefined && normalizeId(memberId) === normalizeId(options.current)) continue
+      if (current !== undefined && normalizeId(memberId) === normalizeId(current)) continue
       const info = byId.get(normalizeId(memberId))
       if (info === undefined) {
         // A lineage member absent from the current corpus is a real fact worth

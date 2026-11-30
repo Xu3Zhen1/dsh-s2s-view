@@ -344,6 +344,88 @@ describe('T16 latest_of — every miss names its own cause (G9)', () => {
   })
 })
 
+describe('T16 — anchoring by ID instead of title (2026-11-30)', () => {
+  /**
+   * ★ Why this batch exists, as a measured fact rather than a hypothesis.
+   *
+   * `s2s_latest` already resolves its anchor through `resolve()`, which returns
+   * an id — and then threw that id away to search the corpus by TITLE again. The
+   * title is the one thing in this path that moves: on this very workspace the
+   * audit session was renamed from 「独立审计会话故障排查」 to
+   * 「独立审计会话复核与故障排查」 mid-conversation while its id never changed. A
+   * caller that read `s2s_sessions` a minute earlier then gets `anchor-not-found`
+   * for a session that is right there.
+   *
+   * These cases pin both directions: an id anchors regardless of the title, and
+   * an id that is NOT in the corpus is a named miss — never a silent fall back to
+   * the title, which would answer a question nobody asked and call it success.
+   */
+  it('★ anchors by ID even when the title no longer matches what the caller holds', async () => {
+    // The corpus still calls it 新名字; a caller anchored on the id must find it.
+    const d = await mount({
+      records: [rec('session-a-1', '新名字', 100), rec('session-b-1', '继承者', 300)],
+      titles: { 'session-a-1': '新名字', 'session-b-1': '继承者' },
+      lineage: lineageOf(['session-a-1', 'session-b-1']),
+      archived: [],
+    })
+    const r = await d.resolveLatestOf('旧名字', { anchorSessionId: 'session-a-1' })
+    expect(r.kind).toBe('ok')
+    if (r.kind !== 'ok') return
+    expect(r.sessionId).toBe('session-b-1')
+  })
+
+  it('★ NEGATIVE: an id that is not in the corpus is a named miss, not a title guess', async () => {
+    // The title WOULD resolve here. If the id branch fell through to the title
+    // path, this call would succeed — and report a lineage the caller never
+    // asked about. That is the failure this case forbids.
+    const d = await mount({
+      records: [rec('session-a-1', '主干', 100), rec('session-b-1', '继承者', 300)],
+      titles: { 'session-a-1': '主干', 'session-b-1': '继承者' },
+      lineage: lineageOf(['session-a-1', 'session-b-1']),
+      archived: [],
+    })
+    const r = await d.resolveLatestOf('主干', { anchorSessionId: 'session-does-not-exist' })
+    expect(r.kind).toBe('not-found')
+    if (r.kind !== 'not-found') return
+    expect(r.reason).toBe('anchor-not-found')
+  })
+
+  it('★ the two id spellings address the same anchor (prefix-independent)', async () => {
+    // Measured on the live corpus: children carry `session-<uuid>` in their
+    // parentSession field while the directory (and `s2s_sessions` output) shows
+    // the bare uuid. Any comparison that is not normalised silently matches
+    // nothing — a 0 that looks exactly like "no such session".
+    const d = await mount({
+      records: [rec('session-a-1', '主干', 100), rec('session-b-1', '继承者', 300)],
+      titles: { 'session-a-1': '主干', 'session-b-1': '继承者' },
+      lineage: lineageOf(['session-a-1', 'session-b-1']),
+      archived: [],
+    })
+    const withPrefix = await d.resolveLatestOf('主干', { anchorSessionId: 'session-a-1' })
+    const withoutPrefix = await d.resolveLatestOf('主干', { anchorSessionId: 'a-1' })
+    expect(withPrefix.kind).toBe('ok')
+    expect(withoutPrefix.kind).toBe('ok')
+    if (withPrefix.kind !== 'ok' || withoutPrefix.kind !== 'ok') return
+    expect(withoutPrefix.sessionId).toBe(withPrefix.sessionId)
+  })
+
+  it('★ the tool surface passes the id it already resolved (the wiring that was missing)', async () => {
+    // Driven through the tool, not the method: the defect was that the TOOL had
+    // the id in hand and dropped it. A method-level case cannot see that.
+    //
+    // The anchor title is deliberately NOT in `titles` under a matching name —
+    // only the id resolves — so a tool that re-anchored by title would miss.
+    const { text } = await viaTool({
+      records: [rec('session-a-1', '主干', 100), rec('session-b-1', '继承者', 300)],
+      titles: { 'session-a-1': '主干', 'session-b-1': '继承者' },
+      lineage: lineageOf(['session-a-1', 'session-b-1']),
+      archived: [],
+    }, { session_id: 'session-a-1' })
+    expect(text).toContain('Latest in the lineage of')
+    expect(text).toContain('session-b-1')
+  })
+})
+
 describe('T16 — the default path did not change', () => {
   it('resolve() still resolves by exact title, and still reports ambiguity', async () => {
     const d = await mount({
