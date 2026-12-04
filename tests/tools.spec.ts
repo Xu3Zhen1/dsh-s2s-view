@@ -155,5 +155,79 @@ describe('s2s tools', () => {
       rmSync(home, { recursive: true, force: true })
     }
   })
+
+  /**
+   * ★ Chained continuations: the "A1" half of the question (2026-12-04).
+   *
+   * A session can be continued more than once (`A -> A1 -> A2`), and this
+   * machine really has such a chain in its records
+   * (`c21f78fe -> 6d331a1a -> 9cfa085c`). One hop would stop at A1 and deliver
+   * to a session that is itself already retired — the exact silent failure the
+   * whole feature exists to remove, one level down.
+   *
+   * The chain is followed to the end, and the receipt names EVERY hop, so the
+   * sender can see the path their message took rather than just the endpoint.
+   */
+  it('★ s2s_message follows a CHAIN of continuations, not just one hop', async () => {
+    const home = mkdtempSync(join(tmpdir(), 's2s-home-'))
+    const dir = join(home, 'memory', 'auto-continue-done.d')
+    mkdirSync(dir, { recursive: true })
+    const A = 'c21f78fe-829d-43f2-a6fa-322ab8863ad3'
+    const A1 = 'session-6d331a1a-35d0-4818-8f65-61cef49d66c5'
+    const A2 = 'session-9cfa085c-4244-41ba-abcd-168c43c01da1'
+    const put = (from: string, to: string): void => {
+      writeFileSync(
+        join(dir, createHash('sha256').update(from).digest('hex') + '.json'),
+        JSON.stringify({ from, to, successorFormat: 'raw', status: 'done', at: 1796368000000 }),
+      )
+    }
+    put(A, A1)
+    put('6d331a1a-35d0-4818-8f65-61cef49d66c5', A2)
+    const previousHome = process.env.DSH_HOME
+    process.env.DSH_HOME = home
+    try {
+      const ctx = new Context()
+      const tools: Array<{ name: string; execute: (a: object, e: object) => Promise<{ text: string }> }> = []
+      const deliveredTo: string[] = []
+      ctx.provide('tools', { register: (d: never) => { tools.push(d); return () => {} } } as never)
+      ctx.provide('s2sDiscovery', {
+        resolve: async (name: string, id?: string) => {
+          const byName: Record<string, string> = { A: 'session-' + A }
+          const target = id ?? byName[name]
+          const known: Record<string, { state: string, title: string }> = {
+            ['session-' + A]: { state: 'dormant', title: 'A' },
+            [A1]: { state: 'dormant', title: 'A1' },
+            [A2]: { state: 'live-busy', title: 'A2' },
+          }
+          const hit = target === undefined ? undefined : known[target]
+          if (hit === undefined) return { kind: 'not-found', name: '', candidates: [], reason: 'anchor-not-found' }
+          return { kind: 'ok', sessionId: target, state: hit.state, workspaceDir: 'w', matchedBy: 'id', targetClass: 'ok', title: hit.title }
+        },
+        targetPolicyVerdict: () => undefined,
+        list: async () => [],
+      } as never)
+      ctx.provide('s2sBroker', {
+        deliver: (id: string) => { deliveredTo.push(id); return { state: 'busy', via: 'followup' } },
+        pendingFor: () => ({ live: true, pending: { nextTurn: 0, nextStep: 0 } }),
+        history: () => [],
+      } as never)
+      ctx.provide('s2sLifecycle', new Proxy({} as Record<string, unknown>, {
+        get: function(_t, prop) { if (prop === 'queuedCount') return async () => 0; return () => {} },
+      }) as never)
+      await ctx.plugin(toolsApply)
+      const message = tools.find(t => t.name === 's2s_message')!
+
+      const out = await message.execute({ name: 'A', text: 'ping' }, { agent: { id: 'caller' } })
+      // A -> A1 -> A2: the end of the chain, not the first successor.
+      expect(deliveredTo).toEqual([A2])
+      // Both hops are named, so the sender can audit the path.
+      expect(out.text).toContain('A1')
+      expect(out.text).toContain('A2')
+    } finally {
+      if (previousHome === undefined) delete process.env.DSH_HOME
+      else process.env.DSH_HOME = previousHome
+      rmSync(home, { recursive: true, force: true })
+    }
+  })
 })
 
