@@ -27,5 +27,58 @@ describe('s2s tools', () => {
     await ctx.fiber.dispose()
     expect(disposer).toHaveBeenCalled()
   })
+
+  /**
+   * ★ `s2s_status` must read the RESOLVED id, not the caller's shorthand
+   * (2026-12-04).
+   *
+   * `s2s_sessions` prints an 8-hex prefix, so that is what a caller types. The
+   * agent registry keys sessions as `session-<uuid>` and `agents.get()` is an
+   * exact lookup, so handing the shorthand to `pendingFor` answered
+   * `{ live: false }` for a live session — and the tool rendered
+   * "no live agent, so there is no target inbox to read", i.e. a lookup miss
+   * reported as a fact about the target.
+   *
+   * This case pins the wiring rather than the broker: `pendingFor` must be
+   * CALLED WITH the id resolution returned. Drop the `readId` normalisation and
+   * this goes red on the recorded argument, independently of what the broker
+   * would answer.
+   */
+  it('★ s2s_status hands the RESOLVED session id to the inbox read', async () => {
+    const ctx = new Context()
+    const tools: Array<{ name: string; execute: (a: object, e: object) => Promise<{ text: string }> }> = []
+    const seen: string[] = []
+    ctx.provide('tools', { register: (d: never) => { tools.push(d); return () => {} } } as never)
+    ctx.provide('s2sDiscovery', {
+      list: async () => [],
+      // The caller typed the short form; resolution knows the full one.
+      resolve: async () => ({ kind: 'ok', sessionId: 'session-abc', state: 'live-busy', workspaceDir: 'w', matchedBy: 'id', targetClass: 'ok' }),
+    } as never)
+    ctx.provide('s2sBroker', {
+      pendingFor: (id: string) => { seen.push(id); return { live: true, pending: { nextTurn: 2, nextStep: 0 } } },
+      history: () => [],
+    } as never)
+    // `s2s_status` reaches for several lifecycle methods (target-policy check,
+    // resume reports, mailbox depth). A Proxy keeps this case about the id
+    // wiring instead of about how many collaborators that one tool happens to
+    // touch today — a stub listing them by hand breaks on every unrelated edit.
+    const lifecycleStub = new Proxy({} as Record<string, unknown>, {
+      get: function(_target, prop) {
+        if (prop === 'queuedCount') return async () => 0
+        if (prop === 'resumeReports_') return () => []
+        if (prop === 'resumeReport') return () => undefined
+        return () => {}
+      },
+    })
+    ctx.provide('s2sLifecycle', lifecycleStub as never)
+    await ctx.plugin(toolsApply)
+    const status = tools.find(t => t.name === 's2s_status')!
+
+    const out = await status.execute({ session_id: 'abc' }, { agent: undefined })
+    // Not a guess: the exact id the resolver produced.
+    expect(seen).toEqual(['session-abc'])
+    // And the line reports a REAL count, not the "no live agent" collapse.
+    expect(out.text).toContain('inbox: abc = 2 queued turn(s) + 0 next-step item(s)')
+  })
 })
 

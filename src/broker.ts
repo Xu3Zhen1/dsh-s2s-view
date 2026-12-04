@@ -193,10 +193,40 @@ ${input.text}`
    * inbox is unreadable; the caller must keep those two apart from `{0,0}`.
    */
   pendingFor(sessionId: string): { live: boolean, pending?: { nextTurn: number, nextStep: number } } {
-    const agent = this.liveAgent(sessionId)
+    const agent = this.agentForReading(sessionId)
     if (agent === undefined) return { live: false }
     const pending = this.readPendingInbox(agent)
     return pending === undefined ? { live: true } : { live: true, pending }
+  }
+
+  /**
+   * The live agent for a **read**, tolerating both id spellings.
+   *
+   * ★ Why this exists at all (measured 2026-12-04): the agent registry keys a
+   * session as `session-<uuid>`, while `s2s_sessions` shows an 8-hex prefix and
+   * callers naturally pass either that or the bare uuid. `agents.get()` is an
+   * exact lookup with no prefix resolution, so `pendingFor()` answered
+   * `{ live: false }` for a session that was live and running — and `s2s_status`
+   * rendered that as *"no live agent, so there is no target inbox to read"*.
+   *
+   * The same session, two spellings, opposite answers:
+   *   `1696f9ef-abd9-…`           → no live agent      (wrong)
+   *   `session-1696f9ef-abd9-…`   → 0 queued, 0 step    (right)
+   *
+   * That is the defect the inbox line was written to prevent, arriving through
+   * the line itself. A read must not turn a lookup miss into a claim about the
+   * world, so this tries the registry's own spelling before giving up.
+   *
+   * Deliberately **not** used by {@link deliver}: delivery takes a resolved id
+   * already, and a hand-over must stay an exact match rather than guess.
+   */
+  private agentForReading(sessionId: string): Agent | undefined {
+    const direct = this.liveAgent(sessionId)
+    if (direct !== undefined) return direct
+    // Only the `session-` prefix is filled in; a short prefix is NOT resolved
+    // here, because that would need a corpus scan and would let a typo pick a
+    // session. Callers holding a short id must resolve it first.
+    return sessionId.startsWith('session-') ? undefined : this.liveAgent('session-' + sessionId)
   }
 
   /** Recent process-scoped messages for one session (oldest last). */

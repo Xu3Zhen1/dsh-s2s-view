@@ -160,6 +160,46 @@ describe('s2s broker', () => {
   })
 
   /**
+   * ★ A reader must not have to know the registry's internal spelling (2026-12-04).
+   *
+   * The agent registry keys a session as `session-<uuid>` and `agents.get()` is
+   * an exact lookup. `s2s_sessions` shows an 8-hex prefix, so callers naturally
+   * pass that or the bare uuid — and `pendingFor` answered `{ live: false }` for
+   * a session that was live and writing. `s2s_status` then printed
+   * "no live agent, so there is no target inbox to read", which reads as a fact
+   * about the target when it was only a fact about the looked-up string.
+   *
+   * Measured on gochat: the same session answered `no live agent` for
+   * `1696f9ef-abd9-…` and `0 queued + 0 next-step` for `session-1696f9ef-abd9-…`.
+   * That is the defect the inbox line exists to prevent, committed by the line.
+   *
+   * The negative half matters just as much: the fallback adds only the
+   * `session-` prefix, so an id that matches neither spelling stays `{live:false}`
+   * — a miss must not become a guess.
+   */
+  it('★ pendingFor reads a live session the caller spells without the `session-` prefix', async () => {
+    const ctx = new Context()
+    const live = {
+      id: 'session-abc',
+      status: 'busy',
+      followup: vi.fn(),
+      inject: vi.fn(),
+      inbox: { nextTurn: [{}], nextStep: [] },
+    } as never
+    ctx.provide('agents', {
+      get: (id: unknown) => String(id) === 'session-abc' ? live : undefined,
+    } as never)
+    await ctx.plugin(S2sBroker)
+    const broker = ctx.get('s2sBroker') as S2sBroker
+
+    // The registry's own spelling, and the caller's bare uuid, agree.
+    expect(broker.pendingFor('session-abc')).toEqual({ live: true, pending: { nextTurn: 1, nextStep: 0 } })
+    expect(broker.pendingFor('abc')).toEqual({ live: true, pending: { nextTurn: 1, nextStep: 0 } })
+    // An id that matches neither is still "no live agent", NOT a guessed session.
+    expect(broker.pendingFor('abc-other')).toEqual({ live: false })
+  })
+
+  /**
    * `steer` on an IDLE target must still use `followup`, not `inject`.
    *
    * The contract for `inject()` is "queue model-facing context for the next

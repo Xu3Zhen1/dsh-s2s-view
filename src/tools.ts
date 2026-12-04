@@ -26,6 +26,37 @@ function textRender(_args: object, value: { text: string }): ContentBlock[] {
   return [{ type: 'text', text: value.text }]
 }
 
+/**
+ * ★ Re-judge a hand-over soon after it happens (2026-12-04).
+ *
+ * A row stays `inboxed` until something calls `reconcile()`. The only automatic
+ * triggers were the hourly sweep (`sweepIntervalMs` = 1 h) and a manual
+ * `s2s_reconcile`, so a message that reached the target's log seconds after
+ * delivery kept reading as `inboxed` — which, from outside, is exactly what
+ * "the messages are queueing AGAIN" looks like.
+ *
+ * Measured on gochat, 2026-12-04: 8 rows targeted at `1696f9ef` were ALREADY in
+ * that session's log; one manual reconcile advanced 7 of them to `landed` on the
+ * spot (`log=readable (106 deliver(ies) visible)`), and 1/1 for `8427f425`.
+ * Nothing was stuck — the ledger had simply not re-judged.
+ *
+ * The fix is aimed at the target we just handed something to, not at sweeping
+ * more often: a sweep walks every known target for zombies, which is the wrong
+ * instrument for "confirm this one delivery". Failures are swallowed on purpose
+ * — the hourly sweep is the fallback, and a background refresh must never be
+ * able to fail a receipt.
+ */
+const REJUDGE_DELAY_MS = 8_000
+function scheduleRejudge(ledger: S2sLedger | undefined, sessionId: string): void {
+  if (ledger === undefined) return
+  const timer = setTimeout(function() {
+    void ledger.reconcile(sessionId, { useCache: false }).catch(function() { /* the sweep retries */ })
+  }, REJUDGE_DELAY_MS)
+  // A test process, and a host that exits, must not be held open by this timer.
+  // When it never fires, the hourly sweep still re-judges the row.
+  ;(timer as unknown as { unref?: () => void }).unref?.()
+}
+
 const OUTPUT = {
   schema: { type: 'object' as const, additionalProperties: false as const, properties: { text: { type: 'string' as const, required: true as const } } },
   render: textRender,
@@ -653,6 +684,10 @@ export function buildTools(deps: { ctx: Context; broker: S2sBroker; discovery: S
               // which is exactly the overclaiming invariant I1 forbids.
               if (state !== 'absent') {
                 await noteLedger(ledger, 'markInboxed', function() { return ledger!.markInboxed(msgId, resolved.sessionId) })
+                // The row is `inboxed` and the target is live: a short-delay
+                // reconcile turns "queued" into "landed" within seconds instead
+                // of at the top of the hour. See `scheduleRejudge`.
+                scheduleRejudge(ledger, resolved.sessionId)
               } else {
                 // The attempt has to be undone, not just left unconfirmed: without
                 // this the row stays `delivering` until the next process start, so an
@@ -697,6 +732,12 @@ export function buildTools(deps: { ctx: Context; broker: S2sBroker; discovery: S
             }
             if (lifecycle === undefined) return { text: '"' + labelOf(resolved) + '" is dormant and no lifecycle is configured; use s2s_resume with autoResume=allow to wake it.' + callerNote }
             const outcome = await lifecycle.queueForDormant({ sessionId: resolved.sessionId, from: from, text: args.text, msgId: msgId, ...(args.reply_to === undefined ? {} : { replyTo: args.reply_to }), ...(mode === undefined ? {} : { mode: mode }) })
+              // A wake hands the whole mailbox over to the agent that just came
+              // up, so the same "inboxed until the hourly sweep" lag applies to
+              // every row it drained — re-judge them on the same short delay as a
+              // live hand-over. Skipped when nothing was handed over (`queued`
+              // means the target stayed dormant).
+              if (outcome !== 'queued') scheduleRejudge(ledger, resolved.sessionId)
             if (typeof outcome === 'object' && outcome.kind === 'refused') {
               // T30 (review: refusal results must survive the queueForDormant
               // boundary): the lifecycle returns EVERY refused msgId with its
@@ -999,6 +1040,19 @@ if (clamps.length === 0) {
             ? [...new Set(reports.map(function(r) { return r.sessionId }))]
             : [args.session_id]
           for (const id of targets) {
+            // ★ Read by the spelling the registry actually keys on (2026-12-04).
+            //
+            // `targets` holds the caller's own input — an 8-hex prefix or a bare
+            // uuid. Both reads below hand the id to services that look agents up
+            // with `agents.get()`, which is an EXACT match on `session-<uuid>`
+            // with no prefix resolution. So `inbox:` answered "no live agent" for
+            // a session that was live and writing: same session, two spellings,
+            // opposite answers (`1696f9ef-…` → no live agent; `session-1696f9ef-…`
+            // → `0 queued + 0 next-step`). A lookup miss is not a fact about the
+            // target, so the resolved id — not the caller's shorthand — is what
+            // gets read. The line still prints `id`, so the receipt shows what the
+            // caller asked about rather than quietly substituting another name.
+            let readId = id
             if (args.session_id !== undefined) {
               // `resolve` returns `{ kind: 'err' }` for a bad request and the
               // discovery variants for a real lookup — handle ALL of them, or an
@@ -1021,8 +1075,9 @@ if (clamps.length === 0) {
                   + ' This is NOT "0 waiting".')
                 continue
               }
+              if (resolved.kind === 'ok') readId = resolved.sessionId
             }
-            const queued = await lifecycle.queuedCount(id)
+            const queued = await lifecycle.queuedCount(readId)
             // Say which queue, because there IS another one: input already
             // handed to a live agent waits in that agent's `inbox.nextTurn` and
             // is not counted here at all.
@@ -1035,7 +1090,7 @@ if (clamps.length === 0) {
             // never collapsed: no live agent (nothing to read — NOT zero),
             // unreadable (no verdict), and a real count.
             const inbox = typeof broker.pendingFor === 'function'
-              ? broker.pendingFor(id)
+              ? broker.pendingFor(readId)
               // A broker without this method (an older build, or a test double)
               // is "no reading", never "0 pending" — the same distinction the
               // unreadable branch below makes. Reading a missing capability as a

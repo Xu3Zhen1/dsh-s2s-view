@@ -1,7 +1,7 @@
 {
   "_comment": "G2 regression baseline: per spec file, the number of test cases. Only ever add. Regenerate with: node scripts/verify-regression-gate.mjs --write-baseline",
   "files": {
-    "tests/broker.spec.ts": 8,
+    "tests/broker.spec.ts": 11,
     "tests/budget.spec.ts": 13,
     "tests/client.dock.spec.ts": 6,
     "tests/client.stream.spec.ts": 5,
@@ -23,7 +23,7 @@
     "tests/history.spec.ts": 6,
     "tests/index.spec.ts": 9,
     "tests/judge.spec.ts": 5,
-    "tests/latest-of.spec.ts": 18,
+    "tests/latest-of.spec.ts": 22,
     "tests/ledger-backoff.spec.ts": 10,
     "tests/ledger-backup.spec.ts": 6,
     "tests/ledger-clock.spec.ts": 8,
@@ -45,7 +45,7 @@
     "tests/mailbox.spec.ts": 4,
     "tests/reasoning-hygiene.spec.ts": 6,
     "tests/reconcile-cache-observability.spec.ts": 7,
-    "tests/reconcile.spec.ts": 17,
+    "tests/reconcile.spec.ts": 19,
     "tests/schedule.spec.ts": 25,
     "tests/schedule.timer.spec.ts": 2,
     "tests/t23-pressure.spec.ts": 4,
@@ -56,9 +56,9 @@
     "tests/tools-reconcile.spec.ts": 21,
     "tests/tools-self-target.spec.ts": 30,
     "tests/tools-target-policy.spec.ts": 20,
-    "tests/tools.spec.ts": 1,
+    "tests/tools.spec.ts": 2,
     "tests/window-limits.spec.ts": 5,
     "tests/zombie.spec.ts": 10
   },
-  "total": 627
+  "total": 637
 }
