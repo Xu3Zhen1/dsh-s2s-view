@@ -58,6 +58,71 @@ const REJUDGE_DELAY_MS = 8_000
  * loop instead of delivering into a round trip.
  */
 const CONTINUATION_FOLLOW_LIMIT = 8
+
+/** The "resolved successfully" arm — the only shape the follow walk can start from. */
+type S2sOkResolve = Extract<S2sResolveResult, { kind: 'ok' }>
+
+/**
+ * Walk `dormant -> recorded successor -> …` until the target is live, the chain
+ * ends, or the hop cap is reached.
+ *
+ * Why a shared helper rather than inline (2026-12-05): the first version lived
+ * only inside `s2s_message`, so `s2s_resume` on a continued session still woke
+ * the RETIRED one — bringing a session back that the user had already replaced,
+ * and leaving two live branches doing the same work. That is strictly worse than
+ * queueing on it. Both tools now take the same walk.
+ *
+ * Every stop condition says something in `note`, because each is a different
+ * fact and silence would read as "the chain ended here":
+ * - `pending`   — a continuation is in progress; the successor may not exist yet
+ * - `unavailable` — the question could not be asked at all
+ * - `none`      — it really was not continued (the only SILENT case, and the
+ *                 only one where silence is accurate)
+ * - not ok      — a successor is recorded but cannot be resolved in this corpus
+ * - loop        — the records point back at a session already walked
+ * - cap         — still dormant after the hop limit, so there may be more
+ */
+async function followContinuation(
+  initial: S2sOkResolve,
+  resolve: (name?: string, id?: string) => Promise<S2sResolveResult | { kind: 'err', reason: string }>,
+  verb: string,
+): Promise<{ target: S2sOkResolve, note: string }> {
+  let target = initial
+  let note = ''
+  const visited = new Set<string>([normalizeSessionId(target.sessionId)])
+  let hops = 0
+  while (target.state === 'dormant' && hops < CONTINUATION_FOLLOW_LIMIT) {
+    const successor = findSuccessor(target.sessionId)
+    if (successor.kind === 'pending') {
+      note += ' Note: a continuation of "' + labelOf(target) + '" is IN PROGRESS, so its successor may not exist yet.'
+      break
+    }
+    if (successor.kind === 'unavailable') {
+      note += ' Note: whether "' + labelOf(target) + '" was continued could NOT be checked (' + successor.reason + ').'
+      break
+    }
+    if (successor.kind !== 'done') break
+    if (visited.has(normalizeSessionId(successor.successorId))) {
+      note += ' Note: the continuation records loop back to ' + successor.successorId + ', which this walk already visited — stopped there rather than bounce between the two.'
+      break
+    }
+    const next = await resolve(undefined, successor.successorId)
+    if (next.kind !== 'ok') {
+      note += ' "' + labelOf(target) + '" was continued into ' + successor.successorId
+        + ', but that session could not be resolved here (' + next.kind + ').'
+      break
+    }
+    note += ' "' + labelOf(target) + '" was continued into "' + labelOf(next) + '" — ' + verb + '.'
+    visited.add(normalizeSessionId(next.sessionId))
+    target = next
+    hops += 1
+  }
+  if (target.state === 'dormant' && hops >= CONTINUATION_FOLLOW_LIMIT) {
+    note += ' Note: stopped after ' + CONTINUATION_FOLLOW_LIMIT
+      + ' continuation hops with the target still dormant — there may be a newer session beyond this chain.'
+  }
+  return { target, note }
+}
 function scheduleRejudge(ledger: S2sLedger | undefined, sessionId: string): void {
   if (ledger === undefined) return
   const timer = setTimeout(function() {
@@ -599,32 +664,9 @@ export function buildTools(deps: { ctx: Context; broker: S2sBroker; discovery: S
             // guard, the T30 policy verdict and the anti-loop budget below must
             // all judge the session the message is ACTUALLY going to, not the one
             // the caller happened to name.
-            let followNote = ''
-            const visitedTargets = new Set<string>([normalizeSessionId(resolved.sessionId)])
-            for (let hop = 0; hop < CONTINUATION_FOLLOW_LIMIT; hop++) {
-              if (resolved.state !== 'dormant') break
-              const successor = findSuccessor(resolved.sessionId)
-              if (successor.kind === 'pending') {
-                followNote += ' Note: a continuation of "' + labelOf(resolved) + '" is IN PROGRESS, so its successor may not exist yet.'
-                break
-              }
-              if (successor.kind !== 'done') {
-                if (successor.kind === 'unavailable') {
-                  followNote += ' Note: whether "' + labelOf(resolved) + '" was continued could NOT be checked (' + successor.reason + ').'
-                }
-                break
-              }
-              if (visitedTargets.has(normalizeSessionId(successor.successorId))) break
-              const next = await resolve(undefined, successor.successorId)
-              if (next.kind !== 'ok') {
-                followNote += ' "' + labelOf(resolved) + '" was continued into ' + successor.successorId
-                  + ', but that session could not be resolved here (' + next.kind + ').'
-                break
-              }
-              followNote += ' "' + labelOf(resolved) + '" was continued into "' + labelOf(next) + '" — addressed that instead.'
-              visitedTargets.add(normalizeSessionId(next.sessionId))
-              resolved = next
-            }
+            const followed = await followContinuation(resolved, resolve, 'addressed that instead')
+            resolved = followed.target
+            const followNote = followed.note
             // T29: a session must not message itself. Judged against the REAL caller
             // id (`exec.agent.id`), never `args.from`, which the model can fill with
             // anything. This runs after resolution but BEFORE any record, budget
@@ -844,9 +886,16 @@ export function buildTools(deps: { ctx: Context; broker: S2sBroker; discovery: S
         try {
           return await (async function(): Promise<{ text: string }> {
             if (lifecycle === undefined) return { text: 's2s lifecycle is not configured: add a lifecycle config block to enable waking dormant sessions.' }
-            const resolved = await resolve(args.name, args.session_id)
+            let resolved = await resolve(args.name, args.session_id)
             if (resolved.kind === 'err') return { text: resolved.reason }
             if (resolved.kind !== 'ok') return { text: displayResolve(resolved) }
+            // ★ The same continuation walk as s2s_message (2026-12-05). Resuming a
+            // session that was replaced in a continuation would bring the RETIRED
+            // one back to life, leaving two live branches on the same work — worse
+            // than queueing on it, because the dead branch starts spending tokens.
+            const followed = await followContinuation(resolved, resolve, 'that is what this call targets instead')
+            resolved = followed.target
+            const followNote = followed.note
             // T29, same gate as s2s_message: waking one's own session is a self-send
             // through the mailbox, so it is refused before any record, queue entry or
             // resume — a dormant wake would otherwise fabricate lifecycle activity on
@@ -930,12 +979,12 @@ export function buildTools(deps: { ctx: Context; broker: S2sBroker; discovery: S
             // guard, so that was an ordinary call path, not an edge case.
             const head = 'Session "' + labelOf(resolved) + '"' + matchNoteOf(resolved)
             if (outcome === 'resumed') {
-              return { text: head + ' resumed and the queued message(s) were handed to it (queue now: ' + queued + ').' + confirm + selfCheckNote(exec) }
+              return { text: head + ' resumed and the queued message(s) were handed to it (queue now: ' + queued + ').' + confirm + selfCheckNote(exec) + followNote }
             }
             if (outcome === 'already-live') {
-              return { text: head + ' was already live — NO resume was performed (so no preset was composed); the queued message(s) were handed to the running agent (queue now: ' + queued + ').' + confirm + selfCheckNote(exec) }
+              return { text: head + ' was already live — NO resume was performed (so no preset was composed); the queued message(s) were handed to the running agent (queue now: ' + queued + ').' + confirm + selfCheckNote(exec) + followNote }
             }
-            return { text: head + ' is dormant; queued (' + queued + ' total) — nothing delivered yet.' + selfCheckNote(exec) }
+            return { text: head + ' is dormant; queued (' + queued + ' total) — nothing delivered yet.' + selfCheckNote(exec) + followNote }
           })()
         } catch (error: unknown) {
           // Only the T29 self refusal is rendered. Other S2sError codes keep their existing contract (e.g. the unsafe-id guard in s2s_resume is asserted to REJECT upstream), so this wrapper must not swallow them.

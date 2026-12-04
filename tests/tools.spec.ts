@@ -229,5 +229,192 @@ describe('s2s tools', () => {
       rmSync(home, { recursive: true, force: true })
     }
   })
+
+  /**
+   * ★ `s2s_resume` must follow too (2026-12-05).
+   *
+   * The first version of the follow lived only in `s2s_message`, so waking a
+   * session that had already been replaced brought the RETIRED one back to life
+   * and left two live branches on the same work. That is worse than queueing:
+   * the dead branch starts spending tokens again.
+   */
+  it('★ s2s_resume wakes the successor of a continued session, not the retired one', async () => {
+    const home = mkdtempSync(join(tmpdir(), 's2s-home-'))
+    const dir = join(home, 'memory', 'auto-continue-done.d')
+    mkdirSync(dir, { recursive: true })
+    const SRC = 'aaaaaaaa-1111-4111-8111-111111111111'
+    const NEXT = 'session-bbbbbbbb-2222-4222-8222-222222222222'
+    writeFileSync(
+      join(dir, createHash('sha256').update(SRC).digest('hex') + '.json'),
+      JSON.stringify({ from: SRC, to: NEXT, successorFormat: 'raw', status: 'done', at: 1 }),
+    )
+    const previousHome = process.env.DSH_HOME
+    process.env.DSH_HOME = home
+    try {
+      const ctx = new Context()
+      const tools: Array<{ name: string; execute: (a: object, e: object) => Promise<{ text: string }> }> = []
+      const woken: string[] = []
+      ctx.provide('tools', { register: (d: never) => { tools.push(d); return () => {} } } as never)
+      ctx.provide('s2sDiscovery', {
+        resolve: async (name: string, id?: string) => {
+          const target = id ?? (name === 'B' ? 'session-' + SRC : undefined)
+          if (target === undefined) return { kind: 'not-found', name: '', candidates: [], reason: 'anchor-not-found' }
+          return {
+            kind: 'ok',
+            sessionId: target,
+            state: target === NEXT ? 'live-idle' : 'dormant',
+            workspaceDir: 'w',
+            matchedBy: 'id',
+            targetClass: 'ok',
+            title: target === NEXT ? 'B1' : 'B',
+          }
+        },
+        targetPolicyVerdict: () => undefined,
+        list: async () => [],
+      } as never)
+      ctx.provide('s2sBroker', {
+        deliver: () => ({ state: 'idle', via: 'followup' }),
+        pendingFor: () => ({ live: true, pending: { nextTurn: 0, nextStep: 0 } }),
+        history: () => [],
+      } as never)
+      ctx.provide('s2sLifecycle', new Proxy({} as Record<string, unknown>, {
+        get: function(_t, prop) {
+          if (prop === 'queuedCount') return async () => 0
+          // `s2s_resume` reaches the lifecycle to actually wake the target.
+          if (prop === 'queueForDormant') {
+            return async (entry: { sessionId: string }) => { woken.push(entry.sessionId); return 'already-live' }
+          }
+          return () => {}
+        },
+      }) as never)
+      await ctx.plugin(toolsApply)
+      const resume = tools.find(t => t.name === 's2s_resume')!
+
+      const out = await resume.execute({ name: 'B', text: 'wake' }, { agent: { id: 'caller' } })
+      // The session that runs now, not the one that was replaced.
+      expect(woken).toEqual([NEXT])
+      expect(out.text).toContain('was continued into')
+    } finally {
+      if (previousHome === undefined) delete process.env.DSH_HOME
+      else process.env.DSH_HOME = previousHome
+      rmSync(home, { recursive: true, force: true })
+    }
+  })
+
+  /**
+   * ★ Following must not smuggle a self-send past the guard (2026-12-05).
+   *
+   * The walk runs BEFORE `isSelfTarget`, on purpose — but that means the guard
+   * has to be looking at the FOLLOWED target. A record that points at the
+   * caller (`B was continued into A`) must be refused exactly as a direct
+   * self-send would be, not delivered to itself.
+   */
+  it('★ a continuation that points back at the caller is refused, not delivered', async () => {
+    const home = mkdtempSync(join(tmpdir(), 's2s-home-'))
+    const dir = join(home, 'memory', 'auto-continue-done.d')
+    mkdirSync(dir, { recursive: true })
+    const B = 'cccccccc-3333-4333-8333-333333333333'
+    const CALLER = 'session-dddddddd-4444-4444-8444-444444444444'
+    writeFileSync(
+      join(dir, createHash('sha256').update(B).digest('hex') + '.json'),
+      JSON.stringify({ from: B, to: CALLER, successorFormat: 'raw', status: 'done', at: 1 }),
+    )
+    const previousHome = process.env.DSH_HOME
+    process.env.DSH_HOME = home
+    try {
+      const ctx = new Context()
+      const tools: Array<{ name: string; execute: (a: object, e: object) => Promise<{ text: string }> }> = []
+      const deliveredTo: string[] = []
+      ctx.provide('tools', { register: (d: never) => { tools.push(d); return () => {} } } as never)
+      ctx.provide('s2sDiscovery', {
+        resolve: async (name: string, id?: string) => {
+          const target = id ?? (name === 'B' ? 'session-' + B : undefined)
+          if (target === undefined) return { kind: 'not-found', name: '', candidates: [], reason: 'anchor-not-found' }
+          return { kind: 'ok', sessionId: target, state: 'dormant', workspaceDir: 'w', matchedBy: 'id', targetClass: 'ok', title: target }
+        },
+        targetPolicyVerdict: () => undefined,
+        list: async () => [],
+      } as never)
+      ctx.provide('s2sBroker', {
+        deliver: (id: string) => { deliveredTo.push(id); return { state: 'idle', via: 'followup' } },
+        pendingFor: () => ({ live: true, pending: { nextTurn: 0, nextStep: 0 } }),
+        history: () => [],
+      } as never)
+      ctx.provide('s2sLifecycle', new Proxy({} as Record<string, unknown>, {
+        get: function(_t, prop) { if (prop === 'queuedCount') return async () => 0; return () => {} },
+      }) as never)
+      await ctx.plugin(toolsApply)
+      const message = tools.find(t => t.name === 's2s_message')!
+
+      // The tool renders the refusal as a receipt rather than throwing (the T29
+      // code is on the approved render list), so assert on the text AND on the
+      // fact that nothing was handed over.
+      const out = await message.execute({ name: 'B', text: 'ping' }, { agent: { id: CALLER } })
+      expect(out.text).toContain('S2S_SELF_TARGET')
+      expect(deliveredTo).toEqual([])
+    } finally {
+      if (previousHome === undefined) delete process.env.DSH_HOME
+      else process.env.DSH_HOME = previousHome
+      rmSync(home, { recursive: true, force: true })
+    }
+  })
+
+  /**
+   * ★ Hitting the hop cap must be SAID, not silently treated as the end (2026-12-05).
+   *
+   * A chain longer than the cap stops while the target is still dormant. A
+   * receipt that just names the last session read as "this is the newest there
+   * is", which is a completeness claim the code cannot support.
+   */
+  it('★ a chain longer than the cap reports the truncation instead of implying the end', async () => {
+    const home = mkdtempSync(join(tmpdir(), 's2s-home-'))
+    const dir = join(home, 'memory', 'auto-continue-done.d')
+    mkdirSync(dir, { recursive: true })
+    const ids = Array.from({ length: 11 }, (_v, i) => 'e' + String(i).padStart(7, '0') + '-5555-4555-8555-555555555555')
+    for (let i = 0; i < ids.length - 1; i++) {
+      writeFileSync(
+        join(dir, createHash('sha256').update(ids[i]!).digest('hex') + '.json'),
+        JSON.stringify({ from: ids[i], to: 'session-' + ids[i + 1], status: 'done' }),
+      )
+    }
+    const previousHome = process.env.DSH_HOME
+    process.env.DSH_HOME = home
+    try {
+      const ctx = new Context()
+      const tools: Array<{ name: string; execute: (a: object, e: object) => Promise<{ text: string }> }> = []
+      ctx.provide('tools', { register: (d: never) => { tools.push(d); return () => {} } } as never)
+      ctx.provide('s2sDiscovery', {
+        resolve: async (name: string, id?: string) => {
+          const target = id ?? (name === 'A' ? 'session-' + ids[0] : undefined)
+          if (target === undefined) return { kind: 'not-found', name: '', candidates: [], reason: 'anchor-not-found' }
+          // EVERY member stays dormant: that is what makes the cap reachable.
+          return { kind: 'ok', sessionId: target, state: 'dormant', workspaceDir: 'w', matchedBy: 'id', targetClass: 'ok', title: target }
+        },
+        targetPolicyVerdict: () => undefined,
+        list: async () => [],
+      } as never)
+      ctx.provide('s2sBroker', {
+        deliver: () => ({ state: 'absent' }),
+        pendingFor: () => ({ live: false }),
+        history: () => [],
+      } as never)
+      ctx.provide('s2sLifecycle', new Proxy({} as Record<string, unknown>, {
+        get: function(_t, prop) {
+          if (prop === 'queuedCount') return async () => 0
+          if (prop === 'queueForDormant') return async () => 'queued'
+          return () => {}
+        },
+      }) as never)
+      await ctx.plugin(toolsApply)
+      const message = tools.find(t => t.name === 's2s_message')!
+
+      const out = await message.execute({ name: 'A', text: 'ping' }, { agent: { id: 'caller' } })
+      expect(out.text).toContain('stopped after 8 continuation hops')
+    } finally {
+      if (previousHome === undefined) delete process.env.DSH_HOME
+      else process.env.DSH_HOME = previousHome
+      rmSync(home, { recursive: true, force: true })
+    }
+  })
 })
 
