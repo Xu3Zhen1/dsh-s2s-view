@@ -20,6 +20,7 @@ import { S2sError, type S2sErrorCode } from './error.ts'
 import type { S2sArchiveFilterState, S2sTargetClass } from './discovery.ts'
 import type { S2sLatestOfResult } from './discovery.ts'
 import { readHistory } from './history.ts'
+import { findSuccessor, normalizeSessionId } from './continuation.ts'
 import { ledgerDiagnostics, readClampedNextAttempts, readDrainRefusalOutcomes, readSelfCheckSkipped, recordFirstS2sToolCall, recordProbe, recordSelfCheckSkipped, recordSelfRefusalCancelFailure } from './ledger-diagnostics.ts'
 
 function textRender(_args: object, value: { text: string }): ContentBlock[] {
@@ -47,6 +48,16 @@ function textRender(_args: object, value: { text: string }): ContentBlock[] {
  * able to fail a receipt.
  */
 const REJUDGE_DELAY_MS = 8_000
+
+/**
+ * How many continuation hops a single send may follow (2026-12-04).
+ *
+ * Chained continuations are real (`A -> A1 -> A2`), so one hop is not enough.
+ * The cap bounds the work, and the caller's visited set makes a cycle terminate
+ * even earlier: a record that points back at a session already walked stops the
+ * loop instead of delivering into a round trip.
+ */
+const CONTINUATION_FOLLOW_LIMIT = 8
 function scheduleRejudge(ledger: S2sLedger | undefined, sessionId: string): void {
   if (ledger === undefined) return
   const timer = setTimeout(function() {
@@ -570,9 +581,50 @@ export function buildTools(deps: { ctx: Context; broker: S2sBroker; discovery: S
       execute: async function(args, exec) {
         try {
           return await (async function(): Promise<{ text: string }> {
-            const resolved = await resolve(args.name, args.session_id)
+            let resolved = await resolve(args.name, args.session_id)
             if (resolved.kind === 'err') return { text: resolved.reason }
             if (resolved.kind !== 'ok') return { text: displayResolve(resolved) }
+            // ★ Follow a continuation before anything is judged against the target
+            //
+            // A dormant session may have been CONTINUED into a new one. That fact
+            // lives only in the memory plugin's state directory — measured: the
+            // successor carries no `parentSession` (so `traceSession()` and
+            // `s2s_latest` answer with the SOURCE itself), and it is usually
+            // untitled or renamed (so title addressing misses it too). Without
+            // this walk, a message to "B" resolves, queues, and reports success
+            // while B1 — the session that actually runs — never hears it: the
+            // failure is silent, which is the worst shape it could take.
+            //
+            // Placed immediately after resolution on purpose: the self-target
+            // guard, the T30 policy verdict and the anti-loop budget below must
+            // all judge the session the message is ACTUALLY going to, not the one
+            // the caller happened to name.
+            let followNote = ''
+            const visitedTargets = new Set<string>([normalizeSessionId(resolved.sessionId)])
+            for (let hop = 0; hop < CONTINUATION_FOLLOW_LIMIT; hop++) {
+              if (resolved.state !== 'dormant') break
+              const successor = findSuccessor(resolved.sessionId)
+              if (successor.kind === 'pending') {
+                followNote += ' Note: a continuation of "' + labelOf(resolved) + '" is IN PROGRESS, so its successor may not exist yet.'
+                break
+              }
+              if (successor.kind !== 'done') {
+                if (successor.kind === 'unavailable') {
+                  followNote += ' Note: whether "' + labelOf(resolved) + '" was continued could NOT be checked (' + successor.reason + ').'
+                }
+                break
+              }
+              if (visitedTargets.has(normalizeSessionId(successor.successorId))) break
+              const next = await resolve(undefined, successor.successorId)
+              if (next.kind !== 'ok') {
+                followNote += ' "' + labelOf(resolved) + '" was continued into ' + successor.successorId
+                  + ', but that session could not be resolved here (' + next.kind + ').'
+                break
+              }
+              followNote += ' "' + labelOf(resolved) + '" was continued into "' + labelOf(next) + '" — addressed that instead.'
+              visitedTargets.add(normalizeSessionId(next.sessionId))
+              resolved = next
+            }
             // T29: a session must not message itself. Judged against the REAL caller
             // id (`exec.agent.id`), never `args.from`, which the model can fill with
             // anything. This runs after resolution but BEFORE any record, budget
@@ -607,7 +659,7 @@ export function buildTools(deps: { ctx: Context; broker: S2sBroker; discovery: S
             // diagnostics, so a budget/queue/delivery throw cannot erase the fact
             // that an unchecked send proceeded (review: the error path must keep
             // the skipped evidence; the exception itself is re-thrown unchanged).
-            const callerNote = selfCheckNote(exec)
+            const callerNote = selfCheckNote(exec) + followNote
             if (callerNote.length > 0) recordSelfCheckSkipped('s2s_message', resolved.sessionId)
             // Record before delivering: the row must exist for the delivery to
             // advance it, and a message that is lost mid-flight is exactly the one a

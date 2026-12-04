@@ -7,6 +7,7 @@
     "tests/client.stream.spec.ts": 5,
     "tests/composition.spec.ts": 2,
     "tests/concurrency.spec.ts": 9,
+    "tests/continuation.spec.ts": 7,
     "tests/digest.behaviour.spec.ts": 7,
     "tests/digest.capability.spec.ts": 6,
     "tests/digest.columns.spec.ts": 16,
@@ -56,9 +57,9 @@
     "tests/tools-reconcile.spec.ts": 21,
     "tests/tools-self-target.spec.ts": 30,
     "tests/tools-target-policy.spec.ts": 20,
-    "tests/tools.spec.ts": 2,
+    "tests/tools.spec.ts": 3,
     "tests/window-limits.spec.ts": 5,
     "tests/zombie.spec.ts": 10
   },
-  "total": 637
+  "total": 645
 }

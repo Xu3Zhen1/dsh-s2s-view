@@ -1,5 +1,9 @@
 import { describe, expect, it, vi } from 'vitest'
 import { Context } from '@deepseek-ai/cordis'
+import { createHash } from 'node:crypto'
+import { mkdirSync, mkdtempSync, rmSync, writeFileSync } from 'node:fs'
+import { tmpdir } from 'node:os'
+import { join } from 'node:path'
 import { apply as toolsApply } from '../src/tools.ts'
 
 describe('s2s tools', () => {
@@ -79,6 +83,77 @@ describe('s2s tools', () => {
     expect(seen).toEqual(['session-abc'])
     // And the line reports a REAL count, not the "no live agent" collapse.
     expect(out.text).toContain('inbox: abc = 2 queued turn(s) + 0 next-step item(s)')
+  })
+
+  /**
+   * ★ A message to a CONTINUED session must reach its successor (2026-12-04).
+   *
+   * The measured failure: B was continued into B1, B stayed addressable and went
+   * dormant, and nothing in host lineage or in the title pointed at B1. A send to
+   * "B" therefore queued on a session that will never run again — and the
+   * receipt said the agent had accepted it.
+   *
+   * This case pins the WIRING (that the follow actually changes the delivery
+   * target and the receipt), not the record reader, which `continuation.spec.ts`
+   * covers on its own.
+   */
+  it('★ s2s_message follows a dormant target\'s recorded successor', async () => {
+    const home = mkdtempSync(join(tmpdir(), 's2s-home-'))
+    const dir = join(home, 'memory', 'auto-continue-done.d')
+    mkdirSync(dir, { recursive: true })
+    const SOURCE = '8427f425-24e2-49c9-822c-4c97552c5271'
+    const SUCCESSOR = 'session-c86bbc92-e555-4e7e-af95-c7e647c4ea1d'
+    writeFileSync(
+      join(dir, createHash('sha256').update(SOURCE).digest('hex') + '.json'),
+      JSON.stringify({ from: SOURCE, to: SUCCESSOR, successorFormat: 'raw', status: 'done', at: 1796368125513 }),
+    )
+    const previousHome = process.env.DSH_HOME
+    process.env.DSH_HOME = home
+    try {
+      const ctx = new Context()
+      const tools: Array<{ name: string; execute: (a: object, e: object) => Promise<{ text: string }> }> = []
+      const deliveredTo: string[] = []
+      ctx.provide('tools', { register: (d: never) => { tools.push(d); return () => {} } } as never)
+      ctx.provide('s2sDiscovery', {
+        resolve: async (name: string, id?: string) => {
+          const which = id === SUCCESSOR ? SUCCESSOR : 'session-' + SOURCE
+          return {
+            kind: 'ok',
+            sessionId: which,
+            state: which === SUCCESSOR ? 'live-busy' : 'dormant',
+            workspaceDir: 'w',
+            matchedBy: 'id',
+            targetClass: 'ok',
+            title: which === SUCCESSOR ? 'B1' : 'B',
+          }
+        },
+        targetPolicyVerdict: () => undefined,
+        list: async () => [],
+      } as never)
+      ctx.provide('s2sBroker', {
+        deliver: (id: string) => { deliveredTo.push(id); return { state: 'busy', via: 'followup' } },
+        pendingFor: () => ({ live: true, pending: { nextTurn: 0, nextStep: 0 } }),
+        history: () => [],
+      } as never)
+      ctx.provide('s2sLifecycle', new Proxy({} as Record<string, unknown>, {
+        get: function(_t, prop) {
+          if (prop === 'queuedCount') return async () => 0
+          return () => {}
+        },
+      }) as never)
+      await ctx.plugin(toolsApply)
+      const message = tools.find(t => t.name === 's2s_message')!
+
+      const out = await message.execute({ name: 'B', text: 'ping' }, { agent: { id: 'caller' } })
+      // Delivered to the session that actually runs, not the one that was named.
+      expect(deliveredTo).toEqual([SUCCESSOR])
+      // And the receipt says so, so the sender is not left believing B heard it.
+      expect(out.text).toContain('was continued into')
+    } finally {
+      if (previousHome === undefined) delete process.env.DSH_HOME
+      else process.env.DSH_HOME = previousHome
+      rmSync(home, { recursive: true, force: true })
+    }
   })
 })
 
