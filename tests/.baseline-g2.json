@@ -11,6 +11,7 @@
     "tests/digest.behaviour.spec.ts": 7,
     "tests/digest.capability.spec.ts": 6,
     "tests/digest.columns.spec.ts": 16,
+    "tests/digest.prefilter.spec.ts": 3,
     "tests/discovery-addressing.spec.ts": 23,
     "tests/discovery-report.spec.ts": 4,
     "tests/discovery.cache.spec.ts": 22,
@@ -57,9 +58,9 @@
     "tests/tools-reconcile.spec.ts": 21,
     "tests/tools-self-target.spec.ts": 30,
     "tests/tools-target-policy.spec.ts": 20,
-    "tests/tools.spec.ts": 3,
+    "tests/tools.spec.ts": 7,
     "tests/window-limits.spec.ts": 5,
     "tests/zombie.spec.ts": 10
   },
-  "total": 645
+  "total": 652
 }

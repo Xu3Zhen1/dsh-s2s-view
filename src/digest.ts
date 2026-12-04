@@ -49,6 +49,31 @@ const DEFAULT_LIMIT = 20
 /** Hard cap on conversations rendered by one call. */
 const MAX_LIMIT = 200
 
+/**
+ * How many session logs `s2s_digest` reads at once (2026-12-05).
+ *
+ * The reads are independent, so a serial loop bought nothing but latency: on
+ * this machine the digest walked **181** logs one after another before it even
+ * applied the caller's filter. Bounded (not unbounded) concurrency keeps the
+ * open-file count sane while removing the serial wait.
+ */
+const READ_CONCURRENCY = 8
+
+/** Run `fn` over `items` with at most `limit` in flight, preserving order. */
+async function mapLimit<T, R>(items: readonly T[], limit: number, fn: (item: T) => Promise<R>): Promise<R[]> {
+  const out: R[] = new Array(items.length)
+  let next = 0
+  const workers = Math.max(1, Math.min(limit, items.length))
+  await Promise.all(Array.from({ length: workers }, async () => {
+    for (;;) {
+      const index = next++
+      if (index >= items.length) return
+      out[index] = await fn(items[index]!)
+    }
+  }))
+  return out
+}
+
 /** Per-session log deadline: one slow log must not hold up the whole digest. */
 const READ_TIMEOUT_MS = 8_000
 
@@ -523,19 +548,35 @@ async function buildDigest(
   // A digest showing at most `limit` rows must never pay for the whole corpus.
 
   const cap = await timelineCapability()
-  const rowsWithTimeline: DigestRow[] = []
-  for (const row of rows) {
-    if (cap.read === undefined) {
-      rowsWithTimeline.push({ ...row, readError: cap.reason })
-      continue
-    }
-    try {
-      const facts = await cap.read(row.sessionId)
-      rowsWithTimeline.push({ ...row, ...summarizeTimeline(facts) })
-    } catch (error: unknown) {
-      rowsWithTimeline.push({ ...row, readError: messageOf(error) })
-    }
-  }
+  // ★ Filter BEFORE the timeline reads, and read concurrently (2026-12-05).
+  //
+  // Measured on this machine: 181 sessions, and asking for ONE of them by id
+  // still paid for all 181 logs, read **one after another**. The digest's own
+  // title path had already been made late and bounded (see the note above:
+  // "folding all known sessions … blew the 8 s deadline"); the timeline read
+  // never got the same treatment.
+  //
+  // The fallback keeps a real capability: `selectRows` also matches by TITLE
+  // substring, and titles are attached only after this point, so a filter that
+  // matches nothing by id must still scan the corpus or it would silently stop
+  // finding sessions the caller can find today.
+  const prefiltered = args.session_id === undefined
+    ? rows
+    : (() => {
+      const hit = selectRows(rows, args.session_id, callerId)
+      return hit.rows.length > 0 ? hit.rows : rows
+    })()
+  const readFacts = cap.read
+  const rowsWithTimeline: DigestRow[] = readFacts === undefined
+    ? prefiltered.map(row => ({ ...row, readError: cap.reason }))
+    : await mapLimit(prefiltered, READ_CONCURRENCY, async (row): Promise<DigestRow> => {
+      try {
+        const facts = await readFacts(row.sessionId)
+        return { ...row, ...summarizeTimeline(facts) }
+      } catch (error: unknown) {
+        return { ...row, readError: messageOf(error) }
+      }
+    })
 
   const selected = selectRows(rowsWithTimeline, args.session_id, callerId)
   const filtered = args.running_only === true
