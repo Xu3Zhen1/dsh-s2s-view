@@ -210,8 +210,48 @@ function headerTime(snapshot: unknown): number | undefined {
 }
 
 /**
- * Title text from one `readTitleSnapshots` settled value.
+ * The host's durable projection cache, reached structurally so this plugin needs
+ * no dependency on the package. `discovery.ts` documents the same face:
+ * `cachedSnapshot(header, keys)` is the **zero-I/O** read of the current
+ * checkpoint's rows.
+ */
+interface ProjectionCacheLike {
+  cachedSnapshot(meta: unknown, keys?: readonly string[]): { readonly values?: { readonly title?: unknown } } | undefined
+}
+
+/**
+ * A cheap "when did this session last change" key, without touching its log.
  *
+ * Why this exists (2026-12-05): the digest orders by `lastAt`, which only the
+ * log knows, so an unfiltered call read **every** session's log just to sort.
+ * `listSessions()` carries only `header.createdAt`, which is the wrong fact —
+ * an old session active this morning would sort last.
+ *
+ * The title snapshot does carry `updatedAt`, and the projection cache hands it
+ * out with no I/O. It is a **proxy, not the truth**: a session whose title was
+ * never set has no snapshot, and a log can change without a title update. So it
+ * is used to decide *which* rows to examine, and the row that gets printed still
+ * reports its own `lastAt` read from the log. Callers are told which key ranked
+ * the page.
+ *
+ * @returns epoch ms, or `undefined` when the cache cannot answer.
+ */
+function cheapUpdatedAt(cache: ProjectionCacheLike | undefined, entry: unknown): number | undefined {
+  if (cache === undefined || typeof cache.cachedSnapshot !== 'function') return undefined
+  try {
+    const view = cache.cachedSnapshot((entry as { header?: unknown })?.header, ['title'])
+    const title = view?.values?.title as { updatedAt?: unknown } | undefined
+    const t = title?.updatedAt
+    return typeof t === 'number' && Number.isFinite(t) ? t : undefined
+  } catch {
+    // A cache that throws is a missing key, never a hard failure: the digest
+    // falls back to another ranking key and says so.
+    return undefined
+  }
+}
+
+/**
+ * Title text from one `readTitleSnapshots` settled value.
  * **The host returns a title SNAPSHOT OBJECT, not a bare string.** Its shape is
  * `{ title, messageSeqs, source, eventSeq, updatedAt }` (see
  * `@deepseek-ai/dsh-session-title`'s `titleSnapshotFromState`). The snapshot is
@@ -516,10 +556,16 @@ async function buildDigest(
   titleDiagnostic = undefined
 
   const listed = await query.listSessions()
+  // Ranking key for the bounded-read path below; filled while the rows are built
+  // so each listing entry is visited once.
+  const projection = ctx.get('sessionProjectionCache') as ProjectionCacheLike | undefined
+  const cheapKey = new Map<string, number>()
   const rows: DigestRow[] = Array.isArray(listed)
     ? listed.flatMap((entry): DigestRow[] => {
       const id = listRowId(entry)
       if (id === undefined) return []
+      const cheap = cheapUpdatedAt(projection, entry)
+      if (cheap !== undefined) cheapKey.set(id, cheap)
       return [{
         sessionId: id,
         title: undefined,
@@ -548,6 +594,9 @@ async function buildDigest(
   // A digest showing at most `limit` rows must never pay for the whole corpus.
 
   const cap = await timelineCapability()
+  const limit = args.limit === undefined || !Number.isFinite(args.limit)
+    ? DEFAULT_LIMIT
+    : Math.min(Math.max(Math.floor(args.limit), 1), MAX_LIMIT)
   // ★ Filter BEFORE the timeline reads, and read concurrently (2026-12-05).
   //
   // Measured on this machine: 181 sessions, and asking for ONE of them by id
@@ -560,12 +609,29 @@ async function buildDigest(
   // substring, and titles are attached only after this point, so a filter that
   // matches nothing by id must still scan the corpus or it would silently stop
   // finding sessions the caller can find today.
-  const prefiltered = args.session_id === undefined
-    ? rows
-    : (() => {
+  const prefiltered = ((): DigestRow[] => {
+    if (args.session_id !== undefined) {
       const hit = selectRows(rows, args.session_id, callerId)
       return hit.rows.length > 0 ? hit.rows : rows
-    })()
+    }
+    // ★ Bound the UNFILTERED read too (2026-12-05).
+    //
+    // Without a filter the digest must order by "last activity", which only the
+    // log knows — so it read every session's log (301 on this machine) purely to
+    // sort, and then showed `limit` (default 20). That is 15x the work for 1/15th
+    // of the answer.
+    //
+    // Now: rank by the projection cache's `updatedAt` when it can answer (zero
+    // I/O), fall back to `createdAt`, examine only the top `limit`, and tell the
+    // caller that the rest were not examined. The rows that ARE printed still
+    // report `lastAt` read from their own log — the ranking only decides who gets
+    // looked at, never what a row claims.
+    if (rows.length > limit) {
+      const rank = (row: DigestRow): number => cheapKey.get(row.sessionId) ?? row.createdAt ?? 0
+      return [...rows].sort((a, b) => rank(b) - rank(a)).slice(0, limit)
+    }
+    return rows
+  })()
   const readFacts = cap.read
   const rowsWithTimeline: DigestRow[] = readFacts === undefined
     ? prefiltered.map(row => ({ ...row, readError: cap.reason }))
@@ -584,23 +650,29 @@ async function buildDigest(
     : selected.rows
   const ordered = [...filtered].sort((a, b) => (b.lastAt ?? b.createdAt ?? 0) - (a.lastAt ?? a.createdAt ?? 0))
 
-  const limit = args.limit === undefined || !Number.isFinite(args.limit)
-    ? DEFAULT_LIMIT
-    : Math.min(Math.max(Math.floor(args.limit), 1), MAX_LIMIT)
+  // When the read was bounded, `ordered` only covers the examined slice; the
+  // denominator must stay the full corpus or the count would understate it.
+  const examinedPartially = args.session_id === undefined && rows.length > limit
+  const total = examinedPartially ? Math.max(ordered.length, rows.length) : ordered.length
   const page = ordered.slice(0, limit)
   const shown = await attachTitles(query, page)
 
-  const header = `${DIGEST_TOOL_NAME}: ${shown.length} of ${ordered.length} conversation(s)`
-    + (rows.length !== ordered.length ? ` (from ${rows.length} known)` : '')
+  const header = `${DIGEST_TOOL_NAME}: ${shown.length} of ${total} conversation(s)`
+    + (rows.length !== total ? ` (from ${rows.length} known)` : '')
     + (args.running_only === true ? ', opened turns only' : '')
+    + (examinedPartially ? ', ranked by cached title update time (falling back to creation time)' : '')
   const lines = [header, '']
   if (shown.length === 0) {
     lines.push(selected.note ?? 'nothing to show')
   } else {
     for (const row of shown) lines.push(renderRow(row))
   }
-  if (ordered.length > shown.length) {
-    lines.push(`... ${ordered.length - shown.length} more not shown; raise limit or filter with session_id.`)
+  if (total > shown.length) {
+    lines.push(`... ${total - shown.length} more not shown; raise limit or filter with session_id.`)
+  }
+  if (examinedPartially) {
+    // G9: a bounded read must not look like a complete scan.
+    lines.push(`[examined] read ${ordered.length} session log(s); the remaining ${rows.length - ordered.length} were NOT examined — their last-activity time is unknown here.`)
   }
   if (selected.note !== undefined && shown.length > 0) lines.push(`(${selected.note})`)
   lines.push('')

@@ -93,4 +93,36 @@ describe('s2s_digest — filtered calls must not read the whole corpus', () => {
     // order, so a later ordering by time stays deterministic.
     expect(corpus.reads).toEqual(corpus.ids)
   })
+
+  /**
+   * ★ An unfiltered call on a corpus larger than the page must not read the
+   * whole corpus (2026-12-05).
+   *
+   * Ordering by "last activity" needs the logs, so the digest used to read every
+   * one of them (301 here) and then print `limit` (20). That is 15x the work for
+   * 1/15th of the answer. It now ranks by a cheap key and examines only the page.
+   *
+   * The ranking fallback is what this case pins: `cheapUpdatedAt` needs the host
+   * projection cache, which this fake does not provide, so ranking must fall back
+   * to `createdAt` — and the examined set must be the NEWEST by that key, not an
+   * arbitrary slice.
+   */
+  it('★ an unfiltered call larger than the page reads only the page, and says so', async () => {
+    const corpus = fakeCorpus(40)
+    const out = await tool(corpus).execute({}, { agent: undefined })
+    // `createdAt = CREATED - i*1000`, so ids[0] is newest; the page is the first 20.
+    expect(corpus.reads).toEqual(corpus.ids.slice(0, 20))
+    // The denominator stays the whole corpus, or the count would understate it.
+    expect(out.text).toContain('20 of 40 conversation(s)')
+    // And the bounding is declared — a partial read must not read as a full scan.
+    expect(out.text).toContain('[examined]')
+    expect(out.text).toContain('were NOT examined')
+  })
+
+  it('★ a filter still reads exactly one log even when the corpus is far larger than the page', async () => {
+    const corpus = fakeCorpus(40)
+    await tool(corpus).execute({ session_id: corpus.ids[7]! }, { agent: undefined })
+    // The bounded unfiltered path must not swallow the exact-match fast path.
+    expect(corpus.reads).toEqual([corpus.ids[7]])
+  })
 })
