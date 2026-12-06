@@ -143,15 +143,65 @@ export function findSuccessor(sessionId: string, options: { dir?: string, scanLi
 
   const limit = options.scanLimit ?? 500
   let scanned = 0
+  // ★ "no record for this session" and "I cannot read these records" are two
+  // different facts, and collapsing them was a silent-failure hazard
+  // (2026-12-06).
+  //
+  // The reader keys on `from`/`to`. If the memory plugin ever renames those
+  // fields, every record would still parse — and every lookup would answer
+  // `none`, i.e. "this session was never continued". The follow would stop
+  // working while everything looked healthy, which is precisely the failure
+  // shape the whole feature exists to remove.
+  //
+  // So the scan now witnesses the FORMAT, not just the data:
+  //   - some record carries a `from` id        ⇒ the format is readable ⇒ `none`
+  //     is a real answer when ours is not among them
+  //   - files parse but NONE has a `from` id   ⇒ unrecognised format ⇒ unavailable
+  //   - files exist but none parses            ⇒ unreadable files  ⇒ unavailable
+  //   - no files at all                        ⇒ empty dir ⇒ `none` (nothing was
+  //     ever continued here; that IS a readable answer)
+  let parsed = 0
+  let recognised = 0
+  let jsonFiles = 0
+  let hitLimit = false
   for (const name of names) {
     if (!name.endsWith('.json')) continue
-    if (scanned >= limit) break
+    jsonFiles += 1
+    if (scanned >= limit) {
+      hitLimit = true
+      continue
+    }
     scanned += 1
     const record = readRecord(join(dir, name))
     if (record === undefined) continue
+    parsed += 1
     if (typeof record.from !== 'string') continue
+    recognised += 1
     if (normalizeSessionId(record.from) !== bare) continue
     return fromRecord(record)
+  }
+  // Not having looked at every record makes `none` an unearned claim: the match
+  // could be one file further on. Say which part was examined.
+  if (hitLimit) {
+    return {
+      kind: 'unavailable',
+      reason: 'record-scan-limit-reached: examined ' + scanned + ' of ' + jsonFiles + ' record file(s)'
+        + ' — a successor beyond the limit would be missed, so "not continued" is NOT safe here',
+    }
+  }
+  if (recognised > 0) return { kind: 'none' }
+  if (parsed > 0) {
+    return {
+      kind: 'unavailable',
+      reason: 'record-format-unrecognized: ' + parsed + ' record file(s) parsed but none carries a "from" session id'
+        + ' — the memory plugin may have changed its record shape; a "not continued" answer is NOT safe here',
+    }
+  }
+  if (jsonFiles > 0) {
+    return {
+      kind: 'unavailable',
+      reason: 'record-files-unparsable: ' + jsonFiles + ' .json file(s) present but none could be parsed',
+    }
   }
   return { kind: 'none' }
 }

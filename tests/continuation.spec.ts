@@ -88,6 +88,77 @@ describe('continuation — reading the memory plugin\'s successor record', () =>
     expect('reason' in result && result.reason).toContain('record-directory-unreadable')
   })
 
+  /**
+   * ★ A renamed record field must NOT read as "this session was never continued"
+   * (2026-12-06).
+   *
+   * The reader keys on `from`/`to`. If the memory plugin renames them, every
+   * record still parses, every lookup falls through, and the answer becomes
+   * `none` — the follow silently stops working while every receipt looks fine.
+   * That is the exact failure shape this module exists to remove, arriving
+   * through the reader itself.
+   *
+   * So the scan witnesses the FORMAT: files that parse but carry no `from` id
+   * mean "unreadable", not "absent".
+   */
+  it('★ records with an unrecognised shape are "cannot check", not "not continued"', () => {
+    const dir = tempDir()
+    try {
+      // A plausible future shape: the same facts under different names.
+      writeRecord(dir, 'shape-a', { source: BARE, target: SUCCESSOR, state: 'done' })
+      writeRecord(dir, 'shape-b', { fromSession: BARE, toSession: SUCCESSOR, status: 'done' })
+      const result = findSuccessor(BARE, { dir })
+      expect(result.kind).toBe('unavailable')
+      expect('reason' in result && result.reason).toContain('record-format-unrecognized')
+    } finally {
+      rmSync(dir, { recursive: true, force: true })
+    }
+  })
+
+  it('★ unparsable record files are "cannot check" too', () => {
+    const dir = tempDir()
+    try {
+      mkdirSync(dir, { recursive: true })
+      writeFileSync(join(dir, 'a.json'), 'not json at all')
+      writeFileSync(join(dir, 'b.json'), '{"truncated":')
+      const result = findSuccessor(BARE, { dir })
+      expect(result.kind).toBe('unavailable')
+      expect('reason' in result && result.reason).toContain('record-files-unparsable')
+    } finally {
+      rmSync(dir, { recursive: true, force: true })
+    }
+  })
+
+  it('★ an EMPTY directory is still a readable "not continued"', () => {
+    // The guard must not turn "nothing was ever continued here" into "cannot
+    // check" — that would make every first-time lookup report a fault.
+    const dir = tempDir()
+    try {
+      mkdirSync(dir, { recursive: true })
+      expect(findSuccessor(BARE, { dir })).toEqual({ kind: 'none' })
+    } finally {
+      rmSync(dir, { recursive: true, force: true })
+    }
+  })
+
+  /**
+   * ★ A scan that stopped at the limit cannot answer either: the match may be
+   * the next file. The old code broke out of the loop and returned `none`, which
+   * claimed more than it had looked at.
+   */
+  it('★ a scan that hit its limit reports the shortfall instead of "not continued"', () => {
+    const dir = tempDir()
+    try {
+      for (let i = 0; i < 5; i++) writeRecord(dir, 'other-' + i, { from: 'someone-else-' + i, to: SUCCESSOR, status: 'done' })
+      // `scanLimit: 2` means only two of the five records get examined.
+      const result = findSuccessor(BARE, { dir, scanLimit: 2 })
+      expect(result.kind).toBe('unavailable')
+      expect('reason' in result && result.reason).toContain('record-scan-limit-reached')
+    } finally {
+      rmSync(dir, { recursive: true, force: true })
+    }
+  })
+
   it('normalizes the `session-` prefix for comparison only', () => {
     expect(normalizeSessionId(PREFIXED)).toBe(BARE)
     expect(normalizeSessionId(BARE)).toBe(BARE)
