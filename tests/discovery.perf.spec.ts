@@ -1,8 +1,24 @@
-import { describe, expect, it } from 'vitest'
+import { describe, expect, it, afterEach } from 'vitest'
+import { mkdtemp, rm } from 'node:fs/promises'
+import { tmpdir } from 'node:os'
+import { join } from 'node:path'
 import { Context } from '@deepseek-ai/cordis'
 import { S2sDiscoveryService } from '../src/discovery.ts'
 
 function rec(id: string, cwd = '/w') { return { header: { id, cwd }, live: false } }
+
+/**
+ * Isolate the title cache per test.
+ *
+ * Without a `cachePath` the service defaults to the REAL
+ * `~/.dsh/s2s/title-cache.json`: the harness would read the operator's cache and
+ * write fixture ids into it. Measured 2026-12-06 — an earlier run had left
+ * `z1`/`a`/`titleless` in the real cache, and this file's coalescing case then
+ * saw `listSessions` called **0** times because the cached rows answered
+ * instead. Moving the real cache aside made every case pass, which is what
+ * identified the pollution.
+ */
+const cacheDirs: string[] = []
 
 interface Harness {
   records: unknown[]
@@ -10,17 +26,20 @@ interface Harness {
   listSessions?: () => Promise<unknown[]>
 }
 async function harness(opts: Harness) {
+  const cacheDir = await mkdtemp(join(tmpdir(), 's2s-perf-cache-'))
+  cacheDirs.push(cacheDir)
   const ctx = new Context()
   ctx.provide('agents', { get: () => undefined } as never)
   ctx.provide('sessionQuery', {
     listSessions: opts.listSessions ?? (async () => opts.records),
     readTitle: opts.readTitle,
   } as never)
-  await ctx.plugin(S2sDiscoveryService)
+  await ctx.plugin(S2sDiscoveryService, { cachePath: join(cacheDir, 'title-cache.json') })
   return { d: ctx.get('s2sDiscovery') as S2sDiscoveryService, ctx }
 }
 
 describe('s2s discovery perf', () => {
+  afterEach(async () => { for (const d of cacheDirs.splice(0)) await rm(d, { recursive: true, force: true }) })
   it('resolve(sessionId) reads only that one title, not the whole corpus', async () => {
     let reads = 0
     const { d, ctx } = await harness({

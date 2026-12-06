@@ -5,6 +5,24 @@ import { afterEach, describe, expect, it } from 'vitest'
 import { Context } from '@deepseek-ai/cordis'
 import { S2sDiscoveryService } from '../src/discovery.ts'
 
+/**
+ * Per-test cache directory.
+ *
+ * The service defaults `cachePath` to the REAL `~/.dsh/s2s/title-cache.json`,
+ * so a harness that passes no config both reads and WRITES the operator's cache
+ * with fixture ids (`z1`, `a`, `titleless`). That is not theoretical: on
+ * 2026-12-06 the real cache had been populated by an earlier run, and with it
+ * present these two cases failed —
+ *   - `resolve('产品')` answered `ok` instead of `ambiguous`, because id `a`'s
+ *     cached title (`x`) overrode the fixture's title;
+ *   - the perf case saw `listSessions` called 0 times.
+ * Moving the cache aside made all 8 pass, which is what identified it.
+ *
+ * A test that mutates shared operator state is order-dependent by construction:
+ * it passes until someone else's run fills the cache.
+ */
+const cacheDirs: string[] = []
+
 function rec(id: string, cwd: string, live: boolean) { return { header: { id, cwd }, live } }
 function sq(records: unknown[], titles: Record<string, string>) {
   return {
@@ -13,14 +31,17 @@ function sq(records: unknown[], titles: Record<string, string>) {
   }
 }
 async function harness(records: unknown[], agents: { get: (id: unknown) => { status: string } | undefined }, titles: Record<string, string>) {
+  const cacheDir = await mkdtemp(join(tmpdir(), 's2s-disc-cache-'))
+  cacheDirs.push(cacheDir)
   const ctx = new Context()
   ctx.provide('agents', agents)
   ctx.provide('sessionQuery', sq(records, titles))
-  await ctx.plugin(S2sDiscoveryService)
+  await ctx.plugin(S2sDiscoveryService, { cachePath: join(cacheDir, 'title-cache.json') })
   return ctx.get('s2sDiscovery') as S2sDiscoveryService
 }
 
 describe('s2s discovery', () => {
+  afterEach(async () => { for (const d of cacheDirs.splice(0)) await rm(d, { recursive: true, force: true }) })
   it('lists live and dormant sessions with titles and states', async () => {
     const d = await harness([rec('abc', '/w/a', false), rec('def', '/w/b', true)], { get: (id: unknown) => String(id) === 'def' ? { status: 'busy' } : undefined }, { abc: '开发', def: '产品' })
     const list = await d.list()
