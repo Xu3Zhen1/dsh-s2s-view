@@ -30,6 +30,7 @@
  * @module dsh-s2s/digest
  */
 import type { Context } from '@deepseek-ai/cordis'
+import { readProjectionUpdatedAt } from './projection-read.ts'
 import { defineTool } from '@deepseek-ai/dsh-tools'
 import type { ToolDefinition } from '@deepseek-ai/dsh-tools'
 import type { ContentBlock } from '@deepseek-ai/dsh-llm'
@@ -210,16 +211,6 @@ function headerTime(snapshot: unknown): number | undefined {
 }
 
 /**
- * The host's durable projection cache, reached structurally so this plugin needs
- * no dependency on the package. `discovery.ts` documents the same face:
- * `cachedSnapshot(header, keys)` is the **zero-I/O** read of the current
- * checkpoint's rows.
- */
-interface ProjectionCacheLike {
-  cachedSnapshot(meta: unknown, keys?: readonly string[]): { readonly values?: { readonly title?: unknown } } | undefined
-}
-
-/**
  * A cheap "when did this session last change" key, without touching its log.
  *
  * Why this exists (2026-12-05): the digest orders by `lastAt`, which only the
@@ -236,18 +227,8 @@ interface ProjectionCacheLike {
  *
  * @returns epoch ms, or `undefined` when the cache cannot answer.
  */
-function cheapUpdatedAt(cache: ProjectionCacheLike | undefined, entry: unknown): number | undefined {
-  if (cache === undefined || typeof cache.cachedSnapshot !== 'function') return undefined
-  try {
-    const view = cache.cachedSnapshot((entry as { header?: unknown })?.header, ['title'])
-    const title = view?.values?.title as { updatedAt?: unknown } | undefined
-    const t = title?.updatedAt
-    return typeof t === 'number' && Number.isFinite(t) ? t : undefined
-  } catch {
-    // A cache that throws is a missing key, never a hard failure: the digest
-    // falls back to another ranking key and says so.
-    return undefined
-  }
+function cheapUpdatedAt(ctx: Context, entry: unknown): number | undefined {
+  return readProjectionUpdatedAt(ctx, (entry as { header?: unknown })?.header)
 }
 
 /**
@@ -558,13 +539,12 @@ async function buildDigest(
   const listed = await query.listSessions()
   // Ranking key for the bounded-read path below; filled while the rows are built
   // so each listing entry is visited once.
-  const projection = ctx.get('sessionProjectionCache') as ProjectionCacheLike | undefined
   const cheapKey = new Map<string, number>()
   const rows: DigestRow[] = Array.isArray(listed)
     ? listed.flatMap((entry): DigestRow[] => {
       const id = listRowId(entry)
       if (id === undefined) return []
-      const cheap = cheapUpdatedAt(projection, entry)
+      const cheap = cheapUpdatedAt(ctx, entry)
       if (cheap !== undefined) cheapKey.set(id, cheap)
       return [{
         sessionId: id,

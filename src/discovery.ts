@@ -8,7 +8,7 @@
  * - **L0** {@link TitleCache} — durable local cache (memory + one small JSON
  *   file), consulted synchronously. The only cross-version accelerant; works
  *   on every host.
- * - **L1** `ctx.sessionProjectionCache.cachedSnapshot(header, ['title'])` —
+ * - **L1** `readProjectionTitle(ctx, header)` —
  *   the host's zero-I/O listing read (0.1.7+). A rename is visible at the next
  *   durable checkpoint.
  * - **L3** `sessionQuery.readTitle(id)` — a per-session observation that loads
@@ -35,6 +35,7 @@ import { zstdDecompressSync } from 'node:zlib'
 import { Service, type Context } from '@deepseek-ai/cordis'
 import { SessionId } from '@deepseek-ai/dsh-session'
 import type { Agent } from '@deepseek-ai/dsh-agent'
+import { noteTitleRead, readProjectionTitle } from './projection-read.ts'
 import { TitleCache } from './title-cache.ts'
 import type { S2sErrorCode } from './error.ts'
 
@@ -188,34 +189,6 @@ interface SessionQueryLike {
   readTitle(sessionId: unknown): Promise<{ readonly title?: string } | undefined>
 }
 
-/**
- * The host's durable projection cache (0.1.7+), reached structurally so this
- * plugin needs no dependency on the package.
- *
- * Both faces are used, mirroring what the host's own session list does
- * (`dsh-api-session-controller`: `cachedSnapshot(header) ??
- * cachedPredecessorTitle(header)`):
- *
- * - `cachedSnapshot` — the documented zero-I/O listing read of the *current*
- *   checkpoint's rows;
- * - `cachedPredecessorTitle` — a title-only block from a *predecessor*
- *   checkpoint, for the sessions whose current checkpoint carries no title row.
- *
- * Using only the first face was a real defect: every session it could not
- * answer fell through to a per-session `readTitle`, which loads and folds that
- * session's whole log (~39 ms each). Measured against a 238-session corpus that
- * was ~119 fallbacks and a 4.7 s enumeration.
- */
-interface SessionProjectionCacheLike {
-  cachedSnapshot(meta: unknown, keys?: readonly string[]): ProjectionView | undefined
-  cachedPredecessorTitle?(meta: unknown): ProjectionView | undefined
-}
-
-/** The shared shape of both projection-cache faces. */
-interface ProjectionView {
-  readonly values?: { readonly title?: unknown }
-}
-
 /** Discovery service config. */
 export interface S2sDiscoveryConfig {
   /** Override the `${DSH_HOME}/sessions` scan root (tests, exotic layouts). */
@@ -265,7 +238,6 @@ async function mapLimit<T, R>(items: readonly T[], limit: number, fn: (item: T) 
 
 export class S2sDiscoveryService extends Service {
   private queryService?: SessionQueryLike
-  private projectionCache?: SessionProjectionCacheLike
   /** T30: the host's workspace registry, when this fiber can see it. */
   private workspaceRegistry?: WorkspaceRegistryLike
   /** Last registry read failure, for diagnostics — distinct reasons must survive. */
@@ -289,9 +261,6 @@ export class S2sDiscoveryService extends Service {
     // Optional dependencies: bind only when the host provides them.
     ctx.inject(['sessionQuery'], (sctx) => {
       this.queryService = (sctx as unknown as { sessionQuery: SessionQueryLike }).sessionQuery
-    })
-    ctx.inject(['sessionProjectionCache'], (sctx) => {
-      this.projectionCache = (sctx as unknown as { sessionProjectionCache: SessionProjectionCacheLike }).sessionProjectionCache
     })
     ctx.inject(['workspaceRegistry'], (sctx) => {
       this.workspaceRegistry = (sctx as unknown as { workspaceRegistry: WorkspaceRegistryLike }).workspaceRegistry
@@ -418,36 +387,6 @@ export class S2sDiscoveryService extends Service {
   }
 
   /**
-   * L1: read one title from the host's projection cache (0.1.7+).
-   *
-   * `cachedSnapshot` is the documented zero-I/O listing read — it views stored
-   * projection rows and never opens a log. It is version- and lifecycle-matched,
-   * so it returns `undefined` whenever no usable row exists (including after a
-   * session format change, the case that keeps L3 alive).
-   *
-   * @param meta - the listing header that witnesses this session's lifecycle.
-   * @returns `{ title }` when a row answered (a missing title is a real answer),
-   *   or `undefined` when this layer cannot answer at all.
-   */
-  private readTitleFromL1(meta: unknown): { title: string | undefined } | undefined {
-    const projection = this.projectionCache
-    if (projection === undefined || typeof projection.cachedSnapshot !== 'function') return undefined
-    try {
-      // Current checkpoint first, then the predecessor title — the same two
-      // faces, in the same order, that the host's own session list consults.
-      // Without the second, a session whose current checkpoint has no title row
-      // falls all the way through to a full per-session log read.
-      const snapshot = projection.cachedSnapshot(meta, ['title'])
-        ?? (typeof projection.cachedPredecessorTitle === 'function' ? projection.cachedPredecessorTitle(meta) : undefined)
-      if (snapshot === undefined) return undefined
-      const value = snapshot.values?.title
-      return { title: typeof value === 'string' && value.length > 0 ? value : undefined }
-    } catch {
-      return undefined // a broken cache is a miss, never a failure
-    }
-  }
-
-  /**
    * Resolve one session's title as cheaply as the host allows.
    *
    * Order: L0 cache → L1 projection cache → L3 single read → L4 on-disk scan.
@@ -474,7 +413,7 @@ export class S2sDiscoveryService extends Service {
     let read = false
 
     // L1: zero-I/O listing read.
-    const fromL1 = this.readTitleFromL1(meta)
+    const fromL1 = readProjectionTitle(this.ctx, meta)
     if (fromL1 !== undefined) {
       title = fromL1.title
       read = true
@@ -484,6 +423,7 @@ export class S2sDiscoveryService extends Service {
     const query = this.queryService
     if (!read && query !== undefined && typeof query.readTitle === 'function') {
       try {
+        noteTitleRead()
         title = (await query.readTitle(SessionId(sessionId)))?.title
         read = true
       } catch { /* fall through to the on-disk scan */ }
@@ -857,31 +797,8 @@ export class S2sDiscoveryService extends Service {
    */
   private async collectFromQuery(query: SessionQueryLike): Promise<S2sSessionInfo[]> {
     const records = await query.listSessions()
-    const titles = new Map<string, string | undefined>()
-    const misses: SessionRecordLike[] = []
-
-    for (const record of records) {
-      const sessionId = String(record.header.id)
-      const cached = this.cache.get(sessionId, this.now()) // E1/E4
-      if (cached !== undefined) {
-        titles.set(sessionId, cached.title)
-        continue
-      }
-      const fromL1 = this.readTitleFromL1(record.header)
-      if (fromL1 !== undefined) {
-        // A title-less row is a real answer, not a miss.
-        titles.set(sessionId, fromL1.title)
-        this.cache.set(sessionId, fromL1.title, this.now(), record.header.cwd)
-        continue
-      }
-      misses.push(record)
-    }
-
     return mapLimit(records, READ_CONCURRENCY, async (record): Promise<S2sSessionInfo> => {
       const sessionId = String(record.header.id)
-      if (titles.has(sessionId)) {
-        return toInfo(record, sessionId, titles.get(sessionId), this.stateOf(sessionId))
-      }
       // L3: a single-session observation. The only path on hosts without the
       // projection cache (0.1.5 and below), and the fallback on 0.1.7+ when no
       // cached row exists yet for this session.

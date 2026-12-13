@@ -1,6 +1,6 @@
 # 合并 dsh-call-session 黑板 + 兼容 DSH 0.3.0-rc.1 —— 方案
 
-> 状态：**方案，未实施**。本文只描述要做什么、判据是什么、代码注释落在哪里。
+> 状态：**方案 A 本地实现及 G1–G3 通过，未部署；方案 B 未开始**。§1.1 为升级前记录，最新结果见 §4。
 > 依据全部来自实测（`plugin_manager`、包内 grep、`board.json`），不来自推测。
 > 日期 2026-12-13。
 
@@ -11,7 +11,7 @@
 | 事项 | 裁决 |
 |---|---|
 | **先做哪个** | **先修 0.3.0 兼容**。插件当前 `incompatible-version` 被拒，一行未加载；任何合并都不可验证。 |
-| **合并什么** | **只吸收黑板三工具**（`board_post` / `board_list` / `board_clear` 的语义）。 |
+| **合并什么** | 吸收三种行为，按 B3 拆为四个工具：`s2s_board_post/list/get/clear`（共用前缀）。 |
 | **不并什么** | `session_call`（与 `s2s_message` 重复且**无送达确认**）、`session_create`（与"唤醒已存在会话"的定位冲突）、上游 Web 看板 UI。 |
 | **要不要复制代码** | **不复制**。只借鉴行为契约，按本仓不变量重写。若将来确需复制，必须保留 MIT 版权头并在此登记。 |
 | **上游** | `github.com/popu2do/dsh-call-session`，MIT，Copyright (c) 2026 dsh-call-session Contributors，实测版本 **0.1.8**（CHANGELOG 记为 2026-10-10）。 |
@@ -62,13 +62,13 @@
 
 ```
 readProjectionTitle(header) -> { title } | undefined
- 1) ctx.sessionProjections.getProjectionsFromCache(header, ['title'|summaryKeys()])   // 0.3+
- 2) ctx.sessionProjectionCache.cachedSnapshot(header, ['title'])                       // 0.2 兼容
+ 1) sessionProjections.getProjectionsFromCache(header, ['title'])，未命中再传 {acceptLowerFormatVersion:true}
+ 2) sessionProjectionCache.cachedSnapshot(header, ['title'])，未命中再试 cachedPredecessorTitle(header)
  3) undefined                                                                          // 交给各自 L3/回退
 ```
 
 - 两形态都试，因此**同一份代码可跑 0.2 与 0.3**，回退不需要回滚代码。
-- `digest.ts` 的 `cheapUpdatedAt` 走同一适配器，只改取值来源，不改"排序只决定看谁、打印行仍报自己 `lastAt`"的既有语义（I1）。
+- `digest.ts` 走同一模块的 `readProjectionUpdatedAt`。0.3 的 `values.title` 是 string|null，不能拿它读时间；改读 `sessionData.getStatesFromCache(header, ['titleSnapshot'])?.states.titleSnapshot?.updatedAt`，再尝试旧对象值。只影响入页，打印仍报日志 `lastAt`。
 - **失败不抛**：适配器内部吞掉异常并计数（沿用 `discovery.ts` 既有做法），由下面第 2 项呈现。
 
 ### 1.5 必做：把降级变成可观测（G9）
@@ -76,10 +76,10 @@ readProjectionTitle(header) -> { title } | undefined
 `s2s_status` 新增一行：
 
 ```
-projection-cache: fromCache=N  cachedSnapshot=M  fallbackL3=K  (lastPath=…)
+projection-cache: fromCache=N cachedSnapshot=M predecessor=P fallbackL3=K titleMiss=T stateTime=S legacyTime=L timeMiss=U errors=E (lastPath=…)
 ```
 
-判据：**`fallbackL3 > 0` 必须能被看见**，否则 0.3 上升级后的性能退化与"一切正常"不可区分。
+计数自模块加载起累计。前三项为新、旧、旧前驱标题命中（含明确无标题）；fallbackL3 是实际发起的单条读，titleMiss 是有 header 但缓存无答案；stateTime/legacyTime/timeMiss 分别为新旧时间命中和无时间，errors 为可选接口异常次数。全零也可能是尚未查询或只命中 L0。
 配套测试：三个 fake（只有新 API / 只有旧 API / 两者都无）各断言一次，并断言计数出现在状态行里。
 
 ### 1.6 peer 范围与风险
@@ -98,10 +98,10 @@ projection-cache: fromCache=N  cachedSnapshot=M  fallbackL3=K  (lastPath=…)
 
 1. `plugin_manager` 中 `dsh-s2s` **无 `error`**，且 `rows` 非空。
 2. 工具可用：`s2s_status` 回 `handshake fired=1`。
-3. `s2s_status` 出现 §1.5 的 `projection-cache:` 行，且 `fromCache>0`。
+3. 对已知有缓存且未命中 L0 的会话执行发现和摘要，对比两次状态，确认 `fromCache` 和 `stateTime` 分别增长。
 4. G1 `typecheck` = 0；G2 `test:gate` 不减；G3 build + `verify-bundle ×3`。
 5. G7 / G8 如上。
-6. 产物三锚与 `scripts/deploy-lib.mjs --dry-run` 一致。
+6. 产物三锚与 `scripts/deploy-lib.mjs --dry-run` 一致。必须安装带新版 peer 声明的完整包，仅同步 lib 不会解除拒载。
 
 ---
 
@@ -181,7 +181,7 @@ projection-cache: fromCache=N  cachedSnapshot=M  fallbackL3=K  (lastPath=…)
 | 阶段 | 动作 | 判据 |
 |---|---|---|
 | 0 | 修 0.3.0 兼容并上线 | §1.7 全绿 |
-| 1 | 新增 `s2s_board_*`，与 call-session **共存** | 三工具可用；导入 3 条成功；`board_list` 不回正文 |
+| 1 | 新增 `s2s_board_*`，与 call-session **共存** | 四工具可用；核对导入前源记录数和 id；`board_list` 不回正文，`board_get` 单取 |
 | 2 | 观察期：新工具被实际使用至少一次 | 至少一条 `s2s_board_post` 产生并可 `board_get` 取回 |
 | 3 | 卸载 `dsh-call-session` | 卸载后 `s2s_board_*` 仍工作；原 `board.json` 保留存档 |
 
@@ -213,4 +213,5 @@ projection-cache: fromCache=N  cachedSnapshot=M  fallbackL3=K  (lastPath=…)
 
 | 日期 | 项 | 结果 |
 |---|---|---|
-| — | 待填 | — |
+| 2026-12-14 | A 本地 | G1 通过；G2 664 例 / 61 文件（基线 652，新增 6 例）；G3 三项通过。开发依赖仍为旧版，不能代替实机。 |
+| 2026-12-14 | 只读预演 | index B4B3ED05 → A5942B0C / 293091 B；client 03A15D75 / 102849 B、host 9CE32847 / 16784 B 不变。未安装，§1.7 的加载、握手、缓存增量、G7/G8 待验。 |

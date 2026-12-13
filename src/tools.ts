@@ -20,6 +20,7 @@ import { S2sError, type S2sErrorCode } from './error.ts'
 import type { S2sArchiveFilterState, S2sTargetClass } from './discovery.ts'
 import type { S2sLatestOfResult } from './discovery.ts'
 import { readHistory } from './history.ts'
+import { projectionStatus } from './projection-read.ts'
 import { findSuccessor, normalizeSessionId } from './continuation.ts'
 import { ledgerDiagnostics, readClampedNextAttempts, readDrainRefusalOutcomes, readSelfCheckSkipped, recordFirstS2sToolCall, recordProbe, recordSelfCheckSkipped, recordSelfRefusalCancelFailure } from './ledger-diagnostics.ts'
 
@@ -1012,6 +1013,7 @@ export function buildTools(deps: { ctx: Context; broker: S2sBroker; discovery: S
         const backendOf = ledger === undefined ? 'none (no ledger mounted)' : ledger.isOpen ? String(ledger.backend) : 'none (ledger constructed but not open)'
         lines.push('as of: ' + new Date(sampledAt).toISOString() + ' (t=' + sampledAt + '), backend=' + backendOf
           + ' — these numbers are a point-in-time sample and will drift.')
+        lines.push(projectionStatus())
 
         // Ledger: the single most load-bearing optional dependency. Its absence
         // must be stated as a fact, not left to be inferred from empty results.
@@ -1754,4 +1756,3 @@ export function apply(ctx: Context, config?: { scheduleConfigured?: boolean }): 
     return discovery.targetPolicyVerdict(identity)
   })
 }
-
