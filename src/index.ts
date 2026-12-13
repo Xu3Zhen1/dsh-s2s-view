@@ -218,7 +218,6 @@ export function apply(ctx: Context, config: Config = {}): void {
       })
     })
   })
-  ctx.plugin(toolsPlugin, { scheduleConfigured: config.schedule !== undefined })
+  ctx.plugin(toolsPlugin, { scheduleConfigured: config.schedule !== undefined, lifecycleConfigured: config.lifecycle !== undefined })
   ctx.plugin(digestPlugin)
 }
-

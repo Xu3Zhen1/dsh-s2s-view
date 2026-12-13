@@ -468,7 +468,7 @@ export function renderRefusedOutcome(resolved: Extract<S2sResolveResult, { kind:
     + '. The message(s) stay in the target\'s mailbox (never dropped).'
 }
 
-export function buildTools(deps: { ctx: Context; broker: S2sBroker; discovery: S2sDiscoveryService; lifecycle?: S2sLifecycleService; budget?: S2sBudget; schedule?: S2sScheduleService; ledger?: S2sLedger; scheduleConfigured?: boolean }): ToolDefinition[] {
+export function buildTools(deps: { ctx: Context; broker: S2sBroker; discovery: S2sDiscoveryService; lifecycle?: S2sLifecycleService; budget?: S2sBudget; schedule?: S2sScheduleService; ledger?: S2sLedger; scheduleConfigured?: boolean; lifecycleConfigured?: boolean }): ToolDefinition[] {
   const ctx = deps.ctx
   const broker = deps.broker, discovery = deps.discovery, lifecycle = deps.lifecycle, budget = deps.budget, schedule = deps.schedule, ledger = deps.ledger
   // ★ Whether the operator CONFIGURED a schedule block — passed down from the
@@ -479,6 +479,7 @@ export function buildTools(deps: { ctx: Context; broker: S2sBroker; discovery: S
   // that: the two states are now separable at the source, not guessed at the
   // reporting site.
   const scheduleConfigured = deps.scheduleConfigured === true
+  const wakeUnavailable = deps.lifecycleConfigured ? 'lifecycle not bound at tool registration' : 'lifecycle not configured'
   const resolve = async function(name: string | undefined, sessionId: string | undefined): Promise<S2sResolveResult | { kind: 'err'; reason: string }> {
     if ((name === undefined || name.length === 0) && (sessionId === undefined || sessionId.length === 0)) {
       return { kind: 'err', reason: 'Provide a name (the session title) or a session_id.' }
@@ -825,7 +826,7 @@ export function buildTools(deps: { ctx: Context; broker: S2sBroker; discovery: S
                 : ' Waiting input in the target inbox now: ' + delivered.pendingInbox.nextTurn + ' queued turn(s) + ' + delivered.pendingInbox.nextStep + ' next-step item(s). A queued turn is consumed by whatever turn the host starts next — that is NOT one message per turn.'
               return { text: 'Handed to "' + labelOf(resolved) + '"' + matchNote + ' ' + how + ' — state=' + state + '.' + pending + ' This means the agent accepted it, NOT that it is in the target\'s log yet; that is what s2s_reconcile (or s2s_history) confirms.' + callerNote + (warn === undefined ? '' : '\n[s2s-budget] ' + warn) }
             }
-            if (lifecycle === undefined) return { text: '"' + labelOf(resolved) + '" is dormant and no lifecycle is configured; use s2s_resume with autoResume=allow to wake it.' + callerNote }
+            if (lifecycle === undefined) return { text: '"' + labelOf(resolved) + '" is dormant; ' + (deps.lifecycleConfigured ? wakeUnavailable : 'no lifecycle is configured') + '. No wake requested.' + callerNote }
             const outcome = await lifecycle.queueForDormant({ sessionId: resolved.sessionId, from: from, text: args.text, msgId: msgId, ...(args.reply_to === undefined ? {} : { replyTo: args.reply_to }), ...(mode === undefined ? {} : { mode: mode }) })
               // A wake hands the whole mailbox over to the agent that just came
               // up, so the same "inboxed until the hourly sweep" lag applies to
@@ -886,7 +887,7 @@ export function buildTools(deps: { ctx: Context; broker: S2sBroker; discovery: S
       execute: async function(args, exec) {
         try {
           return await (async function(): Promise<{ text: string }> {
-            if (lifecycle === undefined) return { text: 's2s lifecycle is not configured: add a lifecycle config block to enable waking dormant sessions.' }
+            if (lifecycle === undefined) return { text: 's2s ' + (deps.lifecycleConfigured ? wakeUnavailable : 'lifecycle is not configured') + '; check s2s_status.' }
             let resolved = await resolve(args.name, args.session_id)
             if (resolved.kind === 'err') return { text: resolved.reason }
             if (resolved.kind !== 'ok') return { text: displayResolve(resolved) }
@@ -1101,11 +1102,18 @@ if (clamps.length === 0) {
 
         // Resume reports: the G9 discriminator that used to exist only in the
         // logger. This is the read-back that makes it externally checkable.
+        // Diagnostic only: a late service has not received the target-policy hook.
+        let visible = 'lookup-error'
+        try {
+          const current = deps.ctx.get('s2sLifecycle')
+          visible = current == null ? 'absent' : current === lifecycle ? 'bound' : 'unbound'
+        } catch { /* distinguish lookup failure from absence */ }
+        lines.push(`lifecycle: configured=${deps.lifecycleConfigured ?? 'unknown'} boundAtApply=${lifecycle !== undefined} current=${visible}`)
         const reports = lifecycle === undefined
           ? []
           : (args.session_id === undefined ? lifecycle.resumeReports_() : [lifecycle.resumeReport(args.session_id)].filter(function(r) { return r !== undefined }))
         if (lifecycle === undefined) {
-          lines.push('resumes: lifecycle not configured — dormant wakes are unavailable.')
+          lines.push('resumes: ' + wakeUnavailable + ' — dormant wakes are unavailable.')
         } else if (reports.length === 0) {
           lines.push('resumes: none recorded in this process.')
         } else {
@@ -1694,7 +1702,7 @@ export const name = 's2s-tools'
 
 export const inject = ['s2sBroker', 's2sDiscovery', 'tools']
 
-export function apply(ctx: Context, config?: { scheduleConfigured?: boolean }): void {
+export function apply(ctx: Context, config?: { scheduleConfigured?: boolean; lifecycleConfigured?: boolean }): void {
   const tools = ctx.get('tools') as { register(definition: ToolDefinition): () => void }
   // Passed by the parent plugin (see index.ts); absent means "assume not
   // configured", which is the safe reading — it can only under-claim a fault,
@@ -1739,7 +1747,7 @@ export function apply(ctx: Context, config?: { scheduleConfigured?: boolean }): 
   // Optional like the others: the tools must still work when no ledger is
   // mounted, they just cannot report delivery state.
   const ledger = ctx.get('s2sLedger') as S2sLedger | undefined
-  const disposers = buildTools({ ctx: ctx, broker: broker, discovery: discovery, scheduleConfigured: scheduleConfigured, ...(lifecycle === undefined ? {} : { lifecycle: lifecycle }), ...(budget === undefined ? {} : { budget: budget }), ...(schedule === undefined ? {} : { schedule: schedule }), ...(ledger === undefined ? {} : { ledger: ledger }) }).map(function(d) { return tools.register(d) })
+  const disposers = buildTools({ ctx, broker, discovery, scheduleConfigured, lifecycleConfigured: config?.lifecycleConfigured === true, ...(lifecycle === undefined ? {} : { lifecycle }), ...(budget === undefined ? {} : { budget }), ...(schedule === undefined ? {} : { schedule }), ...(ledger === undefined ? {} : { ledger }) }).map(function(d) { return tools.register(d) })
   ctx.effect(function() { return function() { for (const d of disposers) d() } }, 's2s-tools.disposers')
   // T30: the lifecycle's own gates (before `registry.resume` and inside
   // `drain`, which `agent/created` can trigger without any tool call) run the

@@ -1,6 +1,6 @@
 # 合并 dsh-call-session 黑板 + 兼容 DSH 0.3.0-rc.1 —— 方案
 
-> 状态：**方案 A 本地实现及 G1–G3 通过，未部署；方案 B 未开始**。§1.1 为升级前记录，最新结果见 §4。
+> 状态：**方案 A 首版已部署、G7 通过；第二批本地 G1–G3 通过，待部署复验，G8 未验；方案 B 未开始**。§1.1 为升级前记录，最新结果见 §4。
 > 依据全部来自实测（`plugin_manager`、包内 grep、`board.json`），不来自推测。
 > 日期 2026-12-13。
 
@@ -215,3 +215,7 @@ projection-cache: fromCache=N cachedSnapshot=M predecessor=P fallbackL3=K titleM
 |---|---|---|
 | 2026-12-14 | A 本地 | G1 通过；G2 664 例 / 61 文件（基线 652，新增 6 例）；G3 三项通过。开发依赖仍为旧版，不能代替实机。 |
 | 2026-12-14 | 只读预演 | index B4B3ED05 → A5942B0C / 293091 B；client 03A15D75 / 102849 B、host 9CE32847 / 16784 B 不变。未安装，§1.7 的加载、握手、缓存增量、G7/G8 待验。 |
+| 2026-12-14 | 首版 eeda0ba2 实机 | 已加载，握手 fired=1，G7 examined=1 landed=1。digest 被旧 Session.create 探针拦截，状态时间命中 4、未命中 344（累计调用），lifecycle 不可用，未执行 G8。 |
+| 2026-12-14 | A 第二批本地 | digest 只读 sessionQuery.readSession，按调用隔离；G1、G2 667/61（基线 652/61）、G3 通过。预演仅 index A5942B0C → 5ACB8877 / 291394 B，未部署。 |
+
+复验：部署后对本会话执行 `s2s_digest(limit=1, session_id=完整ID)`，应有真实事件类型且无构造错误。前后采样 `s2s_status`：时间主路径按调用分为 stateTime、noStateReader、noStateResult、noTitleSnapshot、invalidTitleTime、stateReadError；无结果不能直接归因为格式过旧。`titleSnapshot.updatedAt` 仅用于候选排序，不是活动时间。lifecycle 的 configured 指父配置是否传入，boundAtApply 指注册时是否绑定，current 区分 absent、bound、unbound、lookup-error；未绑定不能唤醒。G8 需获准的休眠目标验证预设保真。

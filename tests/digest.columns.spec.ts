@@ -72,7 +72,7 @@ function foldTitles(
 
 const ID = 'session-bb46aece-c8d9-45e5-ae88-2be06d2e6694'
 
-describe('A. digest replays with the COMPLETE header', () => {
+describe('A. historical header regression: digest no longer constructs a Session', () => {
   it('a narrowed { id } header fails the host validator — this was the bug', () => {
     // The old behaviour, kept as the negative control: if this ever stops
     // throwing, the validator changed and the fix below is no longer proven.
@@ -91,8 +91,8 @@ describe('A. digest replays with the COMPLETE header', () => {
     const source = readFileSync(new URL('../src/digest.ts', import.meta.url), 'utf8')
     // Assert the absence of the exact narrowing expression that caused the bug.
     expect(source).not.toContain("typeof session.id === 'string' ? { id: session.id }")
-    // …and that the complete record is what gets handed on.
-    expect(source).toContain('session: session !== undefined && session !== null')
+    expect(source).toContain('query.readSession(sessionId)')
+    expect(source).not.toContain('Session.create')
   })
 })
 
@@ -243,7 +243,7 @@ describe('★ titles are folded for the SHOWN page only, never the whole corpus'
     const { readFileSync } = await import('node:fs')
     const source = readFileSync(new URL('../src/digest.ts', import.meta.url), 'utf8')
     const sliceAt = source.indexOf('const page = ordered.slice(0, limit)')
-    const attachAt = source.indexOf('const shown = await attachTitles(query, page)')
+    const attachAt = source.indexOf('const shown = await attachTitles(query, page,')
     expect(sliceAt).toBeGreaterThan(-1)
     expect(attachAt).toBeGreaterThan(-1)
     // Ordering is the whole point: titles must be read for `page`, not for `rows`.
@@ -254,8 +254,8 @@ describe('★ titles are folded for the SHOWN page only, never the whole corpus'
     const { readFileSync } = await import('node:fs')
     const source = readFileSync(new URL('../src/digest.ts', import.meta.url), 'utf8')
     // The old, timed-out call shape.
-    expect(source).not.toContain('attachTitles(query, rows)')
+    expect(source).not.toContain('attachTitles(query, rows')
     // And the argument really is the page.
-    expect(source).toContain('attachTitles(query, page)')
+    expect(source).toContain('attachTitles(query, page,')
   })
 })

@@ -6,26 +6,9 @@
  * carries the LAST EVENT'S TYPE and the time it landed — never its text — so
  * the view stays cheap in context and safe to hand around.
  *
- * ## Where the facts come from, and why it is only ONE optional dependency
- *
- * `SessionCorpus.listSessions()` returns session HEADERS. A header carries the
- * id and the creation time but no last-activity time, so "where did it stop"
- * cannot be answered from the corpus alone:
- *
- * - `readTitleSnapshots()` gives titles, but folds them out of a full log read
- *   internally and exposes no events.
- * - `observeSession()` also builds a full replay-validated log per session, but
- *   it is synchronous and restores a Session object — a read-shaped call with a
- *   write-shaped cost — so a 19-session menu would block the event loop.
- * - `readSession()` returns the balanced log at I/O cost only, and its only
- *   deep tie to the session package is one static replay-validate call.
- *
- * This module therefore reads `sessionQuery.readSession()` and reduces each log
- * to a timeline of `{ seq, type, time }` — types and times, no payloads. The
- * single session-package call is PROBED once per process and the capability is
- * reported honestly: when it is unavailable the menu still lists every
- * conversation, with the timeline column marked unavailable instead of the
- * whole call failing.
+ * Headers do not tell us where a session stopped. Read the host's stored
+ * events without constructing a session, and discard payloads immediately.
+ * An unavailable log affects only its own row.
  *
  * @module dsh-s2s/digest
  */
@@ -78,9 +61,6 @@ async function mapLimit<T, R>(items: readonly T[], limit: number, fn: (item: T) 
 /** Per-session log deadline: one slow log must not hold up the whole digest. */
 const READ_TIMEOUT_MS = 8_000
 
-/** Session-package import specifier; the one cross-package tie this view has. */
-const SESSION_PACKAGE = '@deepseek-ai/dsh-session'
-
 /** Event types that frame a turn without being a move inside it. */
 const STRUCTURAL_EVENT_TYPES = new Set([
   'turn/start',
@@ -110,66 +90,11 @@ interface DigestRow {
   readonly readError: string | undefined
 }
 
-/** Why the timeline capability is unavailable, when it is. */
-interface TimelineCapability {
-  readonly read: ((sessionId: string) => Promise<TimelineFact[]>) | undefined
-  readonly reason: string | undefined
-}
-
-/** Cached probe result: the session module is resolved once per process. */
-let capability: TimelineCapability | undefined
-
-/**
- * Last title-folding diagnostic for the current call, if any.
- *
- * G9: a fallback path must leave an observable trace. Without this, a broken
- * title read is indistinguishable from "this session has no title" — the exact
- * ambiguity that hid the `(untitled)` regression.
- */
-let titleDiagnostic: string | undefined
-
-/** Record why titles could not be folded (cleared at the start of each digest). */
-function noteTitleDiagnostic(reason: string): void {
-  titleDiagnostic = reason
-}
-
 /** Structural view of the host's `sessionQuery` service. */
 interface SessionQueryLike {
   listSessions(signal?: AbortSignal): Promise<unknown>
   readTitleSnapshots(sessionIds: readonly string[], signal?: AbortSignal): Promise<unknown>
-}
-
-/** Structural view of the parts of the session package this view replays. */
-interface SessionModuleLike {
-  /**
-   * The `Session` **class**, not a module-level `create`.
-   *
-   * `@deepseek-ai/dsh-session` exports `Session` (with a *static* `create`), plus
-   * `SessionStore` etc. — it has never exported a bare `create`. An earlier
-   * revision probed `mod.create`, which is always `undefined`, so the timeline
-   * column reported "Session.create is not exported by this host revision" on
-   * every host including the 0.1.x ones it was written against. The capability
-   * probe must look where the function actually lives.
-   */
-  Session?: {
-    create?: (id: string, seed: readonly unknown[], header: unknown, inheritedEventCount: unknown) => unknown
-  }
-}
-
-/** The shape `readSession` resolves to, as far as this view reads it. */
-interface StoredLog {
-  /**
-   * The COMPLETE detached creation header, passed through verbatim.
-   *
-   * It must not be narrowed: `Session.create` replay-validates it with the
-   * host's `validateSessionHeader`, which requires `version === 4`, a matching
-   * `id`, and a numeric `createdAt`. An earlier revision kept only `{ id }`,
-   * which made EVERY replay throw `session header version must be 4, got
-   * undefined` and turned the whole timeline column into a read failure.
-   */
-  readonly session: unknown
-  readonly events: readonly unknown[]
-  readonly inheritedEventCount: unknown
+  readSession?(sessionId: string): Promise<unknown>
 }
 
 /** Text output contract shared with the other s2s model tools. */
@@ -264,7 +189,7 @@ function titleTextOf(raw: unknown): string | undefined {
  * @param rows - rows to annotate.
  * @returns the rows, with `title` filled in where the host knows one.
  */
-async function attachTitles(query: SessionQueryLike, rows: readonly DigestRow[]): Promise<DigestRow[]> {
+async function attachTitles(query: SessionQueryLike, rows: readonly DigestRow[], noteTitleDiagnostic: (reason: string) => void): Promise<DigestRow[]> {
   if (rows.length === 0) return [...rows]
   // G9: a fallback must leave an observable trace. Titles are decorative, so a
   // failure must not sink the digest — but it must not be silent either, or a
@@ -344,67 +269,16 @@ function reduceTimeline(events: readonly unknown[]): TimelineFact[] {
   return facts
 }
 
-/**
- * Resolve the timeline capability once per process.
- *
- * The probe replays an empty log under a session id that cannot be stored, so
- * the call must fail: HOW it fails decides whether the export exists. A missing
- * export yields no reader plus a reason, which the caller renders as an
- * unavailable column rather than a failed call.
- * @returns the cached capability.
- */
-async function timelineCapability(): Promise<TimelineCapability> {
-  if (capability !== undefined) return capability
-  let mod: SessionModuleLike
-  try {
-    mod = (await import(SESSION_PACKAGE)) as SessionModuleLike
-  } catch (error: unknown) {
-    capability = { read: undefined, reason: `session package not importable: ${messageOf(error)}` }
-    return capability
-  }
-  if (typeof mod.Session?.create !== 'function') {
-    capability = { read: undefined, reason: 'Session.create is not exported by this host revision' }
-    return capability
-  }
-  try {
-    mod.Session.create('s2s-digest-probe', [], {}, 0)
-  } catch (error: unknown) {
-    if (error instanceof TypeError) {
-      capability = { read: undefined, reason: 'Session.create is exported but not callable on this host' }
-      return capability
-    }
-  }
-  const create = mod.Session.create
-  capability = {
-    read: async (sessionId: string): Promise<TimelineFact[]> => {
-      const log = await readStoredLog(sessionId)
-      // Replay-validate before folding: a corrupt log must be reported as that
-      // session's read error instead of silently producing a wrong timeline.
-      create(sessionId, log.events, log.session, log.inheritedEventCount)
-      return reduceTimeline(log.events)
-    },
-    reason: undefined,
-  }
-  return capability
-}
-
-/** Read one stored log through the host's session-query service. */
-async function readStoredLog(sessionId: string): Promise<StoredLog> {
-  const query = currentQuery
-  if (query === undefined) throw new Error('sessionQuery is not mounted')
+/** The query service owns log decoding. Never construct or activate a session. */
+async function readFacts(query: SessionQueryLike, sessionId: string): Promise<TimelineFact[]> {
+  if (typeof query.readSession !== 'function') throw new Error('sessionQuery.readSession is unavailable')
   const record = await withDeadline(query.readSession(sessionId), READ_TIMEOUT_MS)
   if (record === undefined || record === null) throw new Error('session-query returned no log')
   const events = (record as { events?: unknown }).events
   if (!Array.isArray(events)) throw new Error('session-query returned no event log')
-  // Pass the header through COMPLETE. Narrowing it here is what broke the
-  // timeline: `Session.create` below replay-validates the header, and a
-  // `{ id }`-only shape fails the host's `validateSessionHeader` on `version`.
-  const session = (record as { session?: unknown }).session
-  return {
-    session: session !== undefined && session !== null && typeof session === 'object' ? session : undefined,
-    events,
-    inheritedEventCount: (record as { inheritedEventCount?: unknown }).inheritedEventCount ?? 0,
-  }
+  const facts = reduceTimeline(events)
+  if (facts.length !== events.length) throw new Error('session-query returned a malformed event')
+  return facts
 }
 
 /** Bound one awaited read so a single slow session cannot stall the digest. */
@@ -421,9 +295,6 @@ async function withDeadline<T>(work: Promise<T>, ms: number): Promise<T> {
     if (timer !== undefined) clearTimeout(timer)
   }
 }
-
-/** The `sessionQuery` service bound for the current call. */
-let currentQuery: (SessionQueryLike & { readSession(sessionId: string): Promise<unknown> }) | undefined
 
 /** Whether a type string is a move rather than turn framing. */
 function isMove(type: string): boolean {
@@ -528,13 +399,12 @@ async function buildDigest(
   args: { session_id?: string; limit?: number; running_only?: boolean },
   callerId: string | undefined,
 ): Promise<string> {
-  const query = ctx.get('sessionQuery') as (SessionQueryLike & { readSession(sessionId: string): Promise<unknown> }) | undefined
+  const query = ctx.get('sessionQuery') as SessionQueryLike | undefined
   if (query === undefined) {
     return 's2s_digest needs the host session-query service, which is not mounted here. '
       + 'Mount the session-query + session-query-sqlite bundles in the profile, then retry.'
   }
-  currentQuery = query
-  titleDiagnostic = undefined
+  let titleDiagnostic: string | undefined
 
   const listed = await query.listSessions()
   // Ranking key for the bounded-read path below; filled while the rows are built
@@ -573,7 +443,6 @@ async function buildDigest(
   // blew the 8 s deadline, which surfaced as `[titles] read failed: timed out`.
   // A digest showing at most `limit` rows must never pay for the whole corpus.
 
-  const cap = await timelineCapability()
   const limit = args.limit === undefined || !Number.isFinite(args.limit)
     ? DEFAULT_LIMIT
     : Math.min(Math.max(Math.floor(args.limit), 1), MAX_LIMIT)
@@ -612,12 +481,9 @@ async function buildDigest(
     }
     return rows
   })()
-  const readFacts = cap.read
-  const rowsWithTimeline: DigestRow[] = readFacts === undefined
-    ? prefiltered.map(row => ({ ...row, readError: cap.reason }))
-    : await mapLimit(prefiltered, READ_CONCURRENCY, async (row): Promise<DigestRow> => {
+  const rowsWithTimeline = await mapLimit(prefiltered, READ_CONCURRENCY, async (row): Promise<DigestRow> => {
       try {
-        const facts = await readFacts(row.sessionId)
+        const facts = await readFacts(query, row.sessionId)
         return { ...row, ...summarizeTimeline(facts) }
       } catch (error: unknown) {
         return { ...row, readError: messageOf(error) }
@@ -635,7 +501,7 @@ async function buildDigest(
   const examinedPartially = args.session_id === undefined && rows.length > limit
   const total = examinedPartially ? Math.max(ordered.length, rows.length) : ordered.length
   const page = ordered.slice(0, limit)
-  const shown = await attachTitles(query, page)
+  const shown = await attachTitles(query, page, reason => { titleDiagnostic = reason })
 
   const header = `${DIGEST_TOOL_NAME}: ${shown.length} of ${total} conversation(s)`
     + (rows.length !== total ? ` (from ${rows.length} known)` : '')

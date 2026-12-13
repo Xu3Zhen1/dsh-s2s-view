@@ -33,7 +33,7 @@ afterEach(async () => {
 })
 
 /** A real ledger over sqlite, plus the tool family wired to it. */
-async function harness(opts: { deliver?: 'idle' | 'busy' | 'absent'; state?: string; lifecycle?: unknown } = {}) {
+async function harness(opts: { deliver?: 'idle' | 'busy' | 'absent'; state?: string; lifecycle?: unknown; lifecycleConfigured?: boolean } = {}) {
   const root = await mkdtemp(join(tmpdir(), 's2s-t6-'))
   dirs.push(root)
   const ctx = new Context()
@@ -65,6 +65,7 @@ async function harness(opts: { deliver?: 'idle' | 'busy' | 'absent'; state?: str
       targetPolicyVerdict: vi.fn(() => undefined),
     classifyTarget: vi.fn((id: string, origin?: string) => (origin === 'subagent' ? 'subagent' : origin !== undefined ? 'unknown' : 'eligible')),}
   const defs = buildTools({
+    ctx, lifecycleConfigured: opts.lifecycleConfigured,
     broker,
     discovery,
     ledger,
@@ -145,6 +146,16 @@ describe('s2s_status (T10)', () => {
     const { by } = await harness({ deliver: 'idle' })
     const out = await by('s2s_status').execute({}, { agent: { id: 'sess-a' } })
     expect(out.text).toContain('lifecycle not configured')
+  })
+
+  it('reports a late service without authorizing an unbound wake', async () => {
+    const { ctx, by } = await harness({ lifecycleConfigured: true })
+    ctx.provide('s2sLifecycle', {} as never)
+    const exec = { agent: { id: 'sess-a' } }
+    const out = await by('s2s_status').execute({}, exec)
+    expect(out.text).toContain('configured=true boundAtApply=false current=unbound')
+    expect(out.text).not.toContain('lifecycle not configured')
+    expect((await by('s2s_resume').execute({ name: 'a', text: 'test' }, exec)).text).toContain('not bound')
   })
 })
 

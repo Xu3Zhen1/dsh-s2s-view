@@ -14,7 +14,8 @@ interface Data {
 
 // Module lifetime, not session totals. Hits count usable answers, not service presence.
 const counts = { fromCache: 0, cachedSnapshot: 0, predecessor: 0, fallbackL3: 0, titleMiss: 0,
-  stateTime: 0, legacyTime: 0, timeMiss: 0, errors: 0 }
+  stateTime: 0, legacyTime: 0, timeMiss: 0, errors: 0,
+  noStateReader: 0, noStateResult: 0, noTitleSnapshot: 0, invalidTitleTime: 0, stateReadError: 0 }
 let lastPath = 'none'
 function record(path: keyof typeof counts) {
   counts[path]++
@@ -54,11 +55,25 @@ function decode(view: View, path: 'fromCache' | 'cachedSnapshot' | 'predecessor'
 
 /** 0.3's title view is string|null. Only the host-only state has updatedAt. */
 export function readProjectionUpdatedAt(ctx: Context, header: unknown): number | undefined {
-  const time = attempt(() => (ctx.get('sessionData') as Data | undefined)
-    ?.getStatesFromCache?.(header, ['titleSnapshot'])?.states?.titleSnapshot?.updatedAt)
-  if (typeof time === 'number' && Number.isFinite(time)) {
-    record('stateTime')
-    return time
+  // One primary outcome per lookup, independent of the eventual legacy fallback.
+  try {
+    const data = ctx.get('sessionData') as Data | undefined
+    if (typeof data?.getStatesFromCache !== 'function') record('noStateReader')
+    else {
+      const result = data.getStatesFromCache(header, ['titleSnapshot'])
+      const snapshot = result?.states?.titleSnapshot
+      const time = snapshot?.updatedAt
+      if (result == null) record('noStateResult')
+      else if (snapshot == null) record('noTitleSnapshot')
+      else if (typeof time !== 'number' || !Number.isFinite(time)) record('invalidTitleTime')
+      else {
+        record('stateTime')
+        return time
+      }
+    }
+  } catch {
+    record('errors')
+    record('stateReadError')
   }
   const legacy = attempt(() => {
     const value = (ctx.get('sessionProjectionCache') as Legacy | undefined)?.cachedSnapshot?.(header, ['title'])?.values?.title

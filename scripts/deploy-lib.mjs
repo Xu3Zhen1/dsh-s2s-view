@@ -56,6 +56,22 @@ const ARTIFACTS = [
   { name: 's2s-history-host.mjs', from: join(REPO, 'lib', 's2s-history-host.mjs'), to: 's2s-history-host.mjs' },
 ]
 
+/**
+ * Declarations that decide whether the deployed code may LOAD AT ALL.
+ *
+ * `package.json` is not a build artifact, but the host's version gate reads the
+ * deployed copy's `peerDependencies` — not the repository's, and not the pin. A
+ * deploy that ships the code but leaves an older manifest behind therefore looks
+ * complete and is still refused at load with `incompatible-version`.
+ *
+ * Measured 2026-12-14: `lib/index.js` had been updated to the 0.3-compatible
+ * build while the deployed manifest still declared `^0.1.0-rc.6 || ^0.2.0-rc.1`,
+ * so the gate kept rejecting a plugin that had in fact been fixed.
+ */
+const DECLARATIONS = [
+  { name: 'package.json', from: join(REPO, 'package.json'), to: 'node_modules/dsh-s2s/package.json' },
+]
+
 const sha256 = (path) => createHash('sha256').update(readFileSync(path)).digest('hex')
 
 function bundleHead() {
@@ -77,8 +93,8 @@ console.log('bundle   = ' + head.slice(0, 8) + (dryRun ? '   (dry run)' : ''))
 console.log('')
 
 let changed = 0
-for (const artifact of ARTIFACTS) {
-  if (!existsSync(artifact.from)) fail('missing build artifact: ' + artifact.from + ' — run `pnpm run build` first')
+for (const artifact of [...ARTIFACTS, ...DECLARATIONS]) {
+  if (!existsSync(artifact.from)) fail('missing source file: ' + artifact.from)
   const target = join(PROFILE, artifact.to)
   if (!existsSync(target)) fail('missing deploy target: ' + target)
   const want = sha256(artifact.from)
