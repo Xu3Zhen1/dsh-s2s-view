@@ -99,6 +99,30 @@
 - 面板仍需人工翻页:单次请求读 8 个会话、每会话取最后 60 条(`MAX_SESSIONS_PER_REQUEST` / `MESSAGES_PER_SESSION`),渲染上限是**全局** 400 条(`FEED_RENDER_LIMIT`)。
 - 与外部标准 A2A agent 互通(需独立网关,本包不做)。
 
+## 与 dsh-call-session 的关系(合并计划,未实施)
+
+同一个宿主里装了另一个跨会话插件 `dsh-call-session`(registry 包,`0.1.8`)。两者**不是替代关系**,重叠只有一处,分工明确:
+
+| 能力 | 由谁提供 | 说明 |
+|---|---|---|
+| 发消息 + 送达确认 | **本包** `s2s_message` / `s2s_reconcile` | 上游 `session_call` 用的是同一种 steer/followup 投递,但**不进账本** ⇒ 两条路径只有一条可确认。合并后只保留本包这条。 |
+| 唤醒 dormant(保 preset) | **本包** `s2s_resume` | 上游 `session_call` 在目标空闲时也会唤醒,但**不复现 preset**。 |
+| 大产物搬运(黑板) | **上游**,计划收进本包 | 本包 `s2s_message` 的正文**必然进对方上下文**,6 KB 产物会污染;本包也没有"按需拉取"语义。 |
+| 创建同级 root 会话 | 上游 `session_create` | **不并**。本仓定位是"唤醒已存在的会话",造会话涉及 preset 组合,与既有 G8 面冲突。 |
+
+- **方案与判据**:`docs/merge-call-session-and-dsh-0.3.0-plan.md`(含升级兼容与合并两部分、验收表、弃用顺序)。
+- **上游**:`https://github.com/popu2do/dsh-call-session`,**MIT**,`Copyright (c) 2026 dsh-call-session Contributors`。**默认清洁室实现**:只借鉴行为契约(字段语义、容量/过期、`list` 只回标题不回正文),**不复制代码**;若将来确需复制,必须在文件头保留 MIT 全文与该版权行,并在上述文档里登记借用清单。
+- **注释义务**:吸收黑板后,`src/board.ts` 文件头须写明上游 URL、MIT 版权行、"行为契约参考、未复制代码",以及与上游的三处差异(归档不删、`list` 不回正文、过期由既有 sweep 推进)。
+
+## 升级兼容(DSH 0.3.0-rc.1)
+
+本包当前在 `0.3.0-rc.1` 上被**版本要求拒绝**(`plugin_manager` 报 `incompatible-version`),一行未加载。原因不是宿主改名,而是本包 `peerDependencies` 只到 `^0.2.0-rc.1`,以及两处投影读接口在 `v0.2.3-alpha.4` 已被**移除**:
+
+- `sessionProjectionCache.cachedSnapshot(header, keys)` → `sessionProjections.getProjectionsFromCache(header, keys)`
+- `sessionProjectionCache.cachedPredecessorTitle(header)` → 无替代(同批移除)
+
+两处都有 `typeof` 守卫,所以**不会崩、只会静默降级**(标题快路径退回逐会话读日志;`s2s_digest` 排序退回 `createdAt`)。迁移设计与判据见 `docs/merge-call-session-and-dsh-0.3.0-plan.md` §1;其中"把降级变成 `s2s_status` 可读计数"是必做项,不是可选项。
+
 ## 开发
 
 ```sh
