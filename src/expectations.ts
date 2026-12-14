@@ -196,7 +196,13 @@ export function linkDecision(input: {
     // ⑦ direction: A→B requests are only answered by B→A messages.
     if (record.fromSessionId !== input.replyToSessionId || record.toSessionId !== input.replyFromSessionId) return false
     // A cancelled expectation accepts no link — inference must not revive it.
-    return record.cancelledAt == null
+    if (record.cancelledAt != null) return false
+    // Inference attaches only to a request with NO reply yet. A request that
+    // already carries a link is no longer waiting, and letting it stay a candidate
+    // made every later reply ambiguous — measured on the live host: one answered
+    // request blocked inference for the next one (two candidates ⇒ no link).
+    // Explicit links are unaffected: they may supersede an inferred candidate.
+    return record.inferredReplyMsgId == null && record.explicitReplyMsgId == null
   })
   if (input.explicitRequestId !== undefined) {
     const explicit = input.expectations.find(function(record) { return record.requestId === input.explicitRequestId })

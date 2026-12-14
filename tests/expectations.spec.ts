@@ -191,4 +191,22 @@ describe('linkDecision', () => {
     const decision = linkDecision({ ...base, expectations: [expectation({ cancelledAt: T0 })] })
     expect(decision.kind).toBe('none')
   })
+
+  it('lets a later request be inferred even when an earlier one is already answered', () => {
+    // Measured on the live host: the answered request stayed a candidate, so the
+    // next reply saw two candidates and was refused as ambiguous — one answered
+    // request silently blocked inference for every request after it.
+    const answered = expectation({ requestId: 'req-old', msgId: 'm-old', explicitReplyMsgId: 'm-reply' })
+    const fresh = expectation({ requestId: 'req-new', msgId: 'm-new' })
+    const decision = linkDecision({ ...base, expectations: [answered, fresh] })
+    expect(decision).toEqual({ kind: 'inferred', requestId: 'req-new' })
+  })
+
+  it('still lets an explicit link supersede an inferred candidate', () => {
+    // The eligibility change must not block the explicit path: superseding an
+    // inferred candidate is exactly what an explicit reply is for.
+    const withCandidate = expectation({ inferredReplyMsgId: 'm-maybe' })
+    const decision = linkDecision({ ...base, explicitRequestId: 'req-1', expectations: [withCandidate] })
+    expect(decision).toEqual({ kind: 'explicit', requestId: 'req-1' })
+  })
 })
