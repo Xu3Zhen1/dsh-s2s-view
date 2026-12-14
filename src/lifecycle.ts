@@ -10,7 +10,7 @@
  * @module dsh-s2s/lifecycle
  */
 
-import { Service, type Context } from '@deepseek-ai/cordis'
+import { Service, Context } from '@deepseek-ai/cordis'
 import { installModelSelection, type Agent, type AgentSetup, type ModelSelection } from '@deepseek-ai/dsh-agent'
 import { SessionId } from '@deepseek-ai/dsh-session'
 import { createUserMessage } from '@deepseek-ai/dsh-llm'
@@ -144,6 +144,39 @@ export interface S2sRefusedOutcome {
 export type S2sQueueOutcome = 'queued' | 'resumed' | 'already-live' | S2sRefusedOutcome
 
 /**
+ * Resolve the root context across cordis versions.
+ *
+ * cordis 4.0.x still answers `ctx.root`; cordis 4.2.0 removed that accessor and
+ * exports the replacement key as `Context.root`, a symbol. Measured on the dev
+ * machine: the host runtime is **4.2.0**, where `ctx.root` is `undefined`,
+ * while this package's own dependency resolves **4.0.1**, where `ctx.root`
+ * works. A build-time typecheck therefore cannot see the break — 4.0.1's
+ * declaration still says `root: this` — and the value only fails at run time.
+ *
+ * That is exactly how the lifecycle went silently missing on 0.3.0-rc.1: the
+ * constructor read `this.ctx.root.on(...)`, threw `Cannot read properties of
+ * undefined`, and `s2sLifecycle` was never registered, so `s2s_status` reported
+ * `configured=true boundAtApply=false current=absent` while the socket that
+ * needs it quietly refused to wake anything.
+ *
+ * Symbol first (modern), legacy property second (old hosts and test doubles),
+ * and a named error last — never a bare `undefined` reaching a property read.
+ */
+export function resolveRootContext(ctx: Context): Context {
+  const symbol = (Context as unknown as { root?: symbol }).root
+  const viaSymbol = symbol === undefined
+    ? undefined
+    : (ctx as unknown as Record<symbol, Context | undefined>)[symbol]
+  if (viaSymbol !== undefined) return viaSymbol
+  const legacy = (ctx as unknown as { root?: Context }).root
+  if (legacy !== undefined) return legacy
+  throw new S2sError(
+    's2s lifecycle: no root context is reachable — this cordis exposes neither the legacy `ctx.root` nor a `Context.root` symbol, so `agent/created` cannot be observed',
+    'S2S_LIFECYCLE',
+  )
+}
+
+/**
  * The lifecycle service. Mounted only when a `lifecycle` config block is
  * present, so deployments that never target dormant sessions pay nothing.
  */
@@ -204,7 +237,7 @@ export class S2sLifecycleService extends Service {
     this.mailbox = new S2sMailbox(config.mailboxDir)
     // A wake can also arrive because someone manually reopened the session;
     // drain on agent creation so the queue clears no matter who resumed.
-    this.offCreated = this.ctx.root.on('agent/created', ({ agent }) => {
+    this.offCreated = resolveRootContext(this.ctx).on('agent/created', ({ agent }) => {
       void this.drain(String(agent.id)).catch((error: unknown) => {
         this.ctx.logger.warn(`s2s lifecycle: drain failed for ${String(agent.id)}: ${String(error)}`)
       })

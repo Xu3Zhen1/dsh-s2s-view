@@ -1,18 +1,17 @@
 {
   "_comment": "G2 regression baseline: per spec file, the number of test cases. Only ever add. Regenerate with: node scripts/verify-regression-gate.mjs --write-baseline",
   "files": {
-    "tests/projection-read.spec.ts": 6,
     "tests/broker.spec.ts": 11,
     "tests/budget.spec.ts": 13,
     "tests/client.dock.spec.ts": 6,
     "tests/client.stream.spec.ts": 5,
     "tests/composition.spec.ts": 2,
     "tests/concurrency.spec.ts": 9,
-    "tests/continuation.spec.ts": 7,
+    "tests/continuation.spec.ts": 11,
     "tests/digest.behaviour.spec.ts": 7,
-    "tests/digest.capability.spec.ts": 6,
+    "tests/digest.capability.spec.ts": 8,
     "tests/digest.columns.spec.ts": 16,
-    "tests/digest.prefilter.spec.ts": 3,
+    "tests/digest.prefilter.spec.ts": 5,
     "tests/discovery-addressing.spec.ts": 23,
     "tests/discovery-report.spec.ts": 4,
     "tests/discovery.cache.spec.ts": 22,
@@ -41,11 +40,13 @@
     "tests/ledger.spec.ts": 12,
     "tests/lifecycle-recovery.spec.ts": 3,
     "tests/lifecycle-retry.spec.ts": 8,
+    "tests/lifecycle-root.spec.ts": 4,
     "tests/lifecycle.model.spec.ts": 17,
     "tests/lifecycle.spec.ts": 9,
     "tests/lineage.spec.ts": 13,
     "tests/mailbox.helpers.spec.ts": 1,
     "tests/mailbox.spec.ts": 4,
+    "tests/projection-read.spec.ts": 6,
     "tests/reasoning-hygiene.spec.ts": 6,
     "tests/reconcile-cache-observability.spec.ts": 7,
     "tests/reconcile.spec.ts": 19,
@@ -55,7 +56,7 @@
     "tests/t24-zombie-deadline.spec.ts": 8,
     "tests/t30-revision.spec.ts": 37,
     "tests/tools-cases.spec.ts": 38,
-    "tests/tools-ledger.spec.ts": 20,
+    "tests/tools-ledger.spec.ts": 21,
     "tests/tools-reconcile.spec.ts": 21,
     "tests/tools-self-target.spec.ts": 30,
     "tests/tools-target-policy.spec.ts": 20,
@@ -63,5 +64,5 @@
     "tests/window-limits.spec.ts": 5,
     "tests/zombie.spec.ts": 10
   },
-  "total": 652
+  "total": 671
 }
