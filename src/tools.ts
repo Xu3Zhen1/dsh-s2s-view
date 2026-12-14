@@ -720,9 +720,17 @@ export function buildTools(deps: { ctx: Context; broker: S2sBroker; discovery: S
                 // Direction: the expectation is [peer → me]; my reply travels [me → peer].
                 const open = await ledger.queryExpectations({ fromSessionId: resolved.sessionId, toSessionId: callerId })
                 if (args.reply_to_request_id !== undefined || open.length > 0) {
+                  // An explicit id must be judged even when it points the WRONG way,
+                  // otherwise a direction failure reads as "no such request" — a
+                  // true statement about this pair and a false one about the id.
+                  let candidates = open
+                  if (args.reply_to_request_id !== undefined && !open.some(function(r) { return r.requestId === args.reply_to_request_id })) {
+                    const named = await ledger.getExpectation(args.reply_to_request_id)
+                    if (named !== undefined) candidates = [...open, named]
+                  }
                   const decision = linkDecision({
                     ...(args.reply_to_request_id === undefined ? {} : { explicitRequestId: args.reply_to_request_id }),
-                    expectations: open,
+                    expectations: candidates,
                     replyFromSessionId: callerId,
                     replyToSessionId: resolved.sessionId,
                     now: Date.now(),
