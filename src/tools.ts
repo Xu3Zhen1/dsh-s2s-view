@@ -744,6 +744,25 @@ export function buildTools(deps: { ctx: Context; broker: S2sBroker; discovery: S
                 }
               }
             }
+            // C2: when a reply is expected, the REQUEST ID must travel with the
+            // message. The recipient already receives the sender's session id (the
+            // header's `from` defaults to `exec.agent.id`, so it can address the
+            // reply), but it cannot open an EXPLICIT link without the request id —
+            // and an inferred link never closes the wait, so without this the
+            // expectation could never reach `replied`.
+            //
+            // It goes in the BODY, not the header: history.ts:214 and
+            // client/index.js:646 parse the header, and widening that format would
+            // touch both parsers for a field only this feature needs. Only
+            // `expect_reply: true` messages carry it, so the default path is
+            // byte-identical to before.
+            const expectRequestId = args.expect_reply === true
+              ? 'req-' + Date.now() + '-' + Math.random().toString(36).slice(2, 8)
+              : undefined
+            const outgoingText = expectRequestId === undefined || callerId === undefined
+              ? args.text
+              : args.text + '\n\n[s2s-request] requestId=' + expectRequestId + ' from-session=' + callerId
+                + ' — to answer, call s2s_message with reply_to_request_id=' + expectRequestId + ' and session_id=' + callerId + '.'
             // Item ①/④: a fallback match must be visible on the receipt, and this is
             // the receipt where it matters most — delivering to a session chosen by
             // prefix is exactly where an unstated approximation would be harmful.
@@ -760,7 +779,7 @@ export function buildTools(deps: { ctx: Context; broker: S2sBroker; discovery: S
             // status query later needs to find. The return is the REAL recorded
             // flag for the post-budget refusal (T30: "a row exists" must be proven).
             const recorded = await noteLedger(ledger, 'record', function() {
-              return ledger!.record({ msgId: msgId, from: from, to: args.name ?? args.session_id ?? resolved.sessionId, text: args.text, ...(args.reply_to === undefined ? {} : { replyTo: args.reply_to }) })
+              return ledger!.record({ msgId: msgId, from: from, to: args.name ?? args.session_id ?? resolved.sessionId, text: outgoingText, ...(args.reply_to === undefined ? {} : { replyTo: args.reply_to }) })
             })
             // C2: a request opens an expectation once its row exists; a reply attaches
             // to the peer's open expectation. Bookkeeping never outranks delivery — a
@@ -772,7 +791,7 @@ export function buildTools(deps: { ctx: Context; broker: S2sBroker; discovery: S
                 if (typeof (ledger as { recordExpectation?: unknown }).recordExpectation !== 'function') {
                   expectationNote = '\n[s2s-expect] NOT opened: this ledger does not support expectations (no recordExpectation). The message still went out.'
                 } else {
-                  const requestId = 'req-' + Date.now() + '-' + Math.random().toString(36).slice(2, 8)
+                  const requestId = expectRequestId ?? 'req-' + Date.now() + '-' + Math.random().toString(36).slice(2, 8)
                   try {
                     await ledger.recordExpectation({ requestId: requestId, msgId: msgId, fromSessionId: callerId, toSessionId: resolved.sessionId, createdAt: Date.now() })
                     expectationNote = '\n[s2s-expect] requestId=' + requestId + ' — a reply is AWAITED. Nothing reads as "replied" until a reply is linked AND confirmed landed in your own log; check s2s_expectations.'
@@ -858,7 +877,7 @@ export function buildTools(deps: { ctx: Context; broker: S2sBroker; discovery: S
                       : 'The claim was lost to a concurrent writer, so this attempt does not own the row.'
                 return { text: 'NOT delivered: the ledger refused to hand over "' + labelOf(resolved) + '" (' + claim.reason + '). ' + why + callerNote + (warn === undefined ? '' : '\n[s2s-budget] ' + warn) }
               }
-              const delivered = broker.deliver(resolved.sessionId, { from: from, text: args.text, msgId: msgId, ...(args.reply_to === undefined ? {} : { replyTo: args.reply_to }), ...(mode === undefined ? {} : { mode: mode }) })
+              const delivered = broker.deliver(resolved.sessionId, { from: from, text: outgoingText, msgId: msgId, ...(args.reply_to === undefined ? {} : { replyTo: args.reply_to }), ...(mode === undefined ? {} : { mode: mode }) })
               const state = delivered.state
               // `absent` means no live agent was there after all — the message was
               // handed to nobody, so the ledger must keep it `queued`. Marking it
@@ -913,7 +932,7 @@ export function buildTools(deps: { ctx: Context; broker: S2sBroker; discovery: S
               return { text: 'Handed to "' + labelOf(resolved) + '"' + matchNote + ' ' + how + ' — state=' + state + '.' + pending + ' This means the agent accepted it, NOT that it is in the target\'s log yet; that is what s2s_reconcile (or s2s_history) confirms.' + callerNote + (warn === undefined ? '' : '\n[s2s-budget] ' + warn) }
             }
             if (lifecycle === undefined) return { text: '"' + labelOf(resolved) + '" is dormant; ' + (deps.lifecycleConfigured ? wakeUnavailable : 'no lifecycle is configured') + '. No wake requested.' + callerNote }
-            const outcome = await lifecycle.queueForDormant({ sessionId: resolved.sessionId, from: from, text: args.text, msgId: msgId, ...(args.reply_to === undefined ? {} : { replyTo: args.reply_to }), ...(mode === undefined ? {} : { mode: mode }) })
+            const outcome = await lifecycle.queueForDormant({ sessionId: resolved.sessionId, from: from, text: outgoingText, msgId: msgId, ...(args.reply_to === undefined ? {} : { replyTo: args.reply_to }), ...(mode === undefined ? {} : { mode: mode }) })
               // A wake hands the whole mailbox over to the agent that just came
               // up, so the same "inboxed until the hourly sweep" lag applies to
               // every row it drained — re-judge them on the same short delay as a
