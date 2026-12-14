@@ -208,7 +208,8 @@ projection-cache: fromCache=N cachedSnapshot=M predecessor=P fallbackL3=K titleM
 
 ## 3. 方案 C：回传闭环（设计稿，未实施）
 
-> **状态：契约已裁定，未编码。** 本节的状态名、约束与判据是实施前的**裁决**，不是建议；
+> **状态：契约已裁定并已按 C0 评审补齐，未编码。** 本节的状态名、约束与判据是实施前的**裁决**，不是建议；
+> C0 整体架构**通过评审**；4 处契约缺口（§3.2.1 / §3.3.1 / §3.4.1 / §3.6–3.7）已补齐，**待复核后开 C1**。
 > 与 A、B 两条线**不混合**（A 管兼容、B 管黑板、C 管请求/回复闭环）。
 > 起因是一个真实缺陷：**消息回传全靠对方自觉**——对方只在自家会话里输出答案、不调 `s2s_message`，
 > 发送方就拿不到，也无从判断拿到没拿到。
@@ -219,11 +220,12 @@ projection-cache: fromCache=N cachedSnapshot=M predecessor=P fallbackL3=K titleM
   "Optional context label for the receiver."；它落库为 `replyTo`（`src/ledger-schema.ts:205`），
   只被原样回显进投递头（`src/broker.ts:139`）与历史渲染（`src/history.ts:214`）。
   **没有任何东西把「我发出的 m1」与「我收到的 m2」连起来。**
-- **状态机只走到投递。** `consumed` 在枚举中声明（`src/ledger-schema.ts:46`），并在 5 处被当作
-  "已消费"跳过（`src/ledger.ts:679 / 1116 / 1342 / 1494 / 1554 / 1662` 一带），但
+- **状态机只走到投递。** `consumed` 在枚举中声明（`src/ledger-schema.ts:46`），并在 **6 处**被当作
+  "已消费"跳过（`src/ledger.ts:679 / 1116 / 1342 / 1494 / 1554 / 1662`，逐个核过），但
   **`src/` 内 `consumed` 的写入点为 0**：`ledger.ts` 的写入只有 `status: 'queued' | 'dead_letter'`
   以及 `advance → inboxed/landed`。⇒ **`consumed` 是"枚举里有、路径不存在"的幽灵状态**。
-  **因此 C1 不能复用消费证据，必须先确证/新建**（见 §3.8 C1）。
+  **裁决（C0 评审）：保留原枚举，不强行制造生产路径；也不让它成为 C2 的前置条件。**
+  若宿主没有可靠消费证据，显式报 `unknown(consumption-unobservable)`（见 §3.2.1）。
 - **观察层同样断。** 2026-12-14 一次唤醒验收中，对方的回复只在**目标会话的投影缓存**
   （`~/.dsh/storages/session_projcache/sessions/<id>.json`，写入时间 09:48:29）里可见，
   **从未经过插件**；发送方无法区分"没送达 / 送达了没处理 / 处理了没回传 / 回传了但没关联"。
@@ -245,6 +247,23 @@ projection-cache: fromCache=N cachedSnapshot=M predecessor=P fallbackL3=K titleM
 正因为分链，一条消息可以同时是 **`landed + acted + overdue`**：确实送到了、对方也跑完了一轮、
 但**没有收到关联回复**。这正是当前无法表达、也最需要识别的情形。
 
+#### 3.2.1 三个事实不能互相冒充（C0 评审裁决）
+
+| 事实 | 证据 | **不代表** |
+|---|---|---|
+| `landed` | 消息进入目标日志 | 已消费 |
+| `acted` | 目标在消息之后出现轮次结束 | **该轮处理了这条消息** |
+| `replied` | 符合关联条件的回信已落入**请求方**日志 | 回答正确 |
+
+反例：目标正在处理另一项任务，期间收到消息，随后**原任务**结束 ⇒ 出现 `turn/end`，
+但**不能证明它处理了新消息**。
+
+- `acted` 的内部命名取 **`turnEndedAfterLanding`**，避免被读成"已消费"。
+- `consumed` **保留原枚举，不制造生产路径**；无可靠消费证据时明确报
+  `unknown(consumption-unobservable)`，**不得用 `acted` 冒充消费**。
+- **C2 的可靠锚点是 `requestId + msgId + 真实双端身份 + landed 证据`，不是 `consumed`。**
+  因此即使最终证实消费不可观测，C2 仍可正常推进。
+
 ### 3.3 每个状态都要有可观测来源，且"不成立"不能默认成"没发生"
 
 | 判定 | 来源 | 不成立时怎么报 |
@@ -252,11 +271,34 @@ projection-cache: fromCache=N cachedSnapshot=M predecessor=P fallbackL3=K titleM
 | `landed` | `sessionQuery.readSession()` 中的 `msgId` 行（I3 允许的唯一读取） | 日志不可读 ⇒ `unknown(日志不可读)`，**不得报 not-arrived** |
 | `consumed` | **待 C1 定义**（候选：该 msgId 出现在某轮 `turn` 的输入侧且该轮已 `turn/end`；或宿主有消费回执——需实测） | 证据不足 ⇒ `unknown`，不猜 |
 | `acted` | 该 msgId 之后出现 `turn/end`（`s2s_digest` 已能读 `turn → turn/end #seq`） | 无 seq 可锚 ⇒ `unknown` |
-| `replied` | expectation 被关联（`explicit` 或 `inferred`） | 未关联 ⇒ `pending`/`overdue` |
+| `replied` | **合法关联成立 AND 回信 `msgId` 已在请求方日志确认 `landed`** | 已关联但回信未落地 ⇒ `pending(回信排队/待确认)`，**不得判 replied** |
 | `overdue` | `deadlineAt` 到期且未关联 | — |
 
 **纪律**：证据不足是一个**独立答案**（`unknown` + reason），不是 `pending` 的同义词——
 否则"查不到"会被读成"还没发生"。
+
+#### 3.3.1 `replied` 必须包含反向送达确认（P0）
+
+只判"已关联"违反 I1 的对称性。反例：A→B 的 m1 已 `landed`；B→A 的回信 m2 已关联，
+但 m2 仍可能 `queued`，甚至最终 `dead_letter` —— **A 根本没收到，却被显示成 `replied`**。
+
+```
+replied = 合法关联成立 AND 回信 msgId 已在请求方日志中确认 landed
+```
+
+| 回信状态 | expectation 判定 |
+|---|---|
+| 已关联，`queued` | `pending`（回信排队中） |
+| 已关联，`inboxed` | `pending`（回信待确认） |
+| 已关联，`landed` | `replied` |
+| 已关联，`dead_letter` | **未收到**，显示回传失败原因 |
+| 无法验证 | `unknown` + reason |
+
+**原请求与反向回信必须执行同一个送达判据。**
+
+**不得用 `updatedAt` 判断先后。** `src/ledger.ts:1733–1739` 落地时写入的是
+`{ status: 'landed', landedSeq: seq, updatedAt: now }`，其中 `updatedAt` 是**对账时刻**、
+不是实际落地时刻；拿它做先后会误拒"回信先发生、原请求后被对账发现"的快速回信。
 
 ### 3.4 自动关联的六条约束
 
@@ -269,6 +311,26 @@ projection-cache: fromCache=N cachedSnapshot=M predecessor=P fallbackL3=K titleM
 4. **显式优先**：已有 `reply_to` 的显式关联**不得被推断覆盖**。
 5. **不篡改**：自动关联只写**关联元数据**，**不得改写原消息正文，也不得改写用户填写的 `reply_to`**。
 6. **`inferred` 恒可见**：任何渲染都必须标"推断"，**禁止显示成确定回复**。
+
+#### 3.4.1 再补三条（C0 评审追加）
+
+**⑦ 显式关联使用专用字段。** 既有 `reply_to` 保持自由文本标签、不改历史语义；
+新增 `reply_to_request_id?: string` 承载显式关联。**显式请求 ID 无效时必须报错，
+不得偷偷降级为推断关联**（那会把"用户指定错了"伪装成"系统猜对了"）。
+
+**⑧ 推断关联不得消除明确回复的等待。** 即使只有一个打开的 expectation，对方也可能
+恰好发来**另一件事**：
+
+| 关联方式 | 展示回信 | 关闭明确回复等待 |
+|---|---|---|
+| `explicit`，已落地 | 是 | **是** |
+| `inferred`，已落地 | 是，**标注推断** | **否** |
+| 多候选歧义 | 不自动关联 | 否 |
+
+否则一条无关回信就能让真正未回复的请求**逃过超时检测**。
+
+**⑨ 关联必须幂等。** 同一回信 `msgId` 被重复对账、重启重放，**不得重复关闭请求或重复通知**。
+后到的明确关联可以**取代推断结论**，但**不得抹去历史证据**（保留原推断记录与时刻）。
 
 ### 3.5 ⑤ 受控自动回传 `auto_return`（仅可行性审查，不并入首批）
 
@@ -294,28 +356,65 @@ projection-cache: fromCache=N cachedSnapshot=M predecessor=P fallbackL3=K titleM
 | `createdAt` / `deadlineAt` | 到期判定的两个锚点 |
 | `status` | `pending / replied / overdue / cancelled` |
 | `linkSource` | `explicit / inferred / none` |
-| `repliedMsgId?` | 关联到的回信（可为空） |
-| `notifiedAt?` | **通知去重，必须落盘**（跨重启不得重复通知） |
-| `schemaVersion` | 与账本同步升版，沿用既有备份纪律 |
+| `requestLandedAt?` | **原请求实际 `landed` 的时刻**；对账发现时刻不算（§3.3.1） |
+| `inferredReplyMsgId?` / `explicitReplyMsgId?` | **两个字段并存**，不共用一个可覆盖的 `repliedMsgId`（推断与明确可能同时存在） |
+| `linkHistory[]` | `{ replyMsgId, source, decidedAt }`：每次关联决策留痕；幂等重放不追加重复项 |
+| `overdueAt?` / `replyLandedAt?` / `cancelledAt?` | 三个时刻分开记：**逾期确实发生过**，迟到回复不得覆盖它 |
+| `notificationId?` | 通知任务的**稳定幂等键**（§3.7.1） |
+| `schemaVersion` | **不预设升版**，见 §3.6.1 |
+
+#### 3.6.1 版本纪律：新增独立表不预设升版
+
+`docs/ledger-backup-and-schema-upgrades.md` §2.1 的两条硬规则是：
+①**只增字段**（additive-only，optional 或带 `default`）；②**破坏性改动**才
+`bump LEDGER_DOMAIN_VERSION`（该常量注释原文：*Bumped only for breaking layout changes*）。
+
+⇒ **新增一张独立表不属于破坏性布局变化**，不得顺手升版。实施前逐条验证：
+
+1. 旧账本能否**直接打开**（不迁移）；
+2. 旧 `messages` 行能否正常读取；
+3. 回滚是否可行（删表后旧代码仍工作）。
+
+三项都通过 ⇒ **不升版**；任一不通过才升，并在 §5 记下落盘证据。
 
 ### 3.7 定时检查（不能只靠用户查状态）
 
 - **必须有实际的定时检查**：复用既有 30s retry timer，或在 ledger sweep 上加一路；
   不能只在 `s2s_status` 被调用时才判定到期。
-- **通知去重持久化**：`notifiedAt` 写盘；重启后同一 expectation 不得再次通知。
+- **通知去重不能只靠 `notifiedAt`**：存在两个崩溃窗口——
+  ①先发通知、尚未写标记 ⇒ 崩溃 ⇒ **重复通知**；
+  ②先写标记、尚未发通知 ⇒ 崩溃 ⇒ **永久漏通知**。
+  改用**持久化通知任务 + 稳定幂等键**（`notificationId`），见 §3.7.1。
 - **迟到回复**：`overdue` 之后收到关联回信 ⇒ 转 `replied(late)`，并**保留原 `overdue` 时刻**
   （陈旧事实不覆盖：逾期确实发生过）。
 - **重启恢复**：`pending`/`overdue` 重新进入检查队列；已通知标记从盘读。
+
+#### 3.7.1 交付保证必须声明，不能承诺"恰好一次"
+
+若通知通道不支持幂等，就**明确声明交付保证**（建议 at-least-once）与**可能的重复窗口**；
+不得在文档、状态或回执里承诺严格恰好一次。判据：声称 at-least-once 就不许静默丢；
+声称恰好一次就必须有幂等证据，否则改成前者。
 
 ### 3.8 实施顺序
 
 | 阶段 | 内容 | 退出条件 |
 |---|---|---|
 | **C0** | 契约、证据来源、状态转换、数据迁移设计（本节） | 本节评审通过 |
-| **C1** | `acted` 活动观测；**核实现有 `consumed` 是否真有生产路径**（§3.1 指其为幽灵状态） | 能在实机上把一条消息判成 `landed → acted`，且 `consumed` 的结论有实测依据 |
-| **C2** | `expect_reply`、独立 expectation、显式与推断关联 | 显式关联与推断关联各跑通一次，`inferred` 渲染可见 |
+| **C1** | `acted`（内部名 `turnEndedAfterLanding`）活动观测；**可**核实现有 `consumed` 是否有生产路径，但**不以制造它为目标** | 实机上把一条消息判成 `landed + acted`；`consumed` 结论如实写明（无证据则 `unknown(consumption-unobservable)`） |
+| **C2** | `expect_reply` / `reply_to_request_id`、独立 expectation、显式与推断关联、**双向 landed 判定** | 显式与推断各跑通一次；`inferred` 渲染可见；回信未落地时判 `pending` 而非 `replied` |
 | **C3** | 超时检测、一次性通知、重启恢复、迟到回复 | 定时到期能自发触发；重启后不重复通知 |
 | **C4** | `auto_return` 可行性验证（不实现） | 给出"唯一归属"是否成立的结论 |
+
+**准入条件（C0 评审结论）**
+
+| 阶段 | 准入 |
+|---|---|
+| C0 整体架构 | ✅ 通过 |
+| C0 证据与状态转换 | 🟡 补齐 §3.2.1 / §3.3.1 / §3.4.1 / §3.6–3.7 后复评 |
+| C1 活动观测 | 契约补齐后可启动，**不要求制造 `consumed`** |
+| C2 请求与回信关联 | **不依赖 `consumed`**，依赖**双向 landed** |
+| C3 超时与恢复 | 必须包含**崩溃窗口**与**幂等**验证 |
+| C4 自动回传 | **仅研究，不授权实现** |
 
 ### 3.9 验收标准
 
@@ -334,6 +433,16 @@ projection-cache: fromCache=N cachedSnapshot=M predecessor=P fallbackL3=K titleM
 **边界**：回信是否**真正回答了问题**属于**内容验收**，投递状态机不得冒充。
 状态机只回答"有没有、可不可信地收到一个回信"。
 
+**反例（必须判错，否则判据不成立）**
+
+| # | 反例 | 期望 |
+|---|---|---|
+| 1 | 无关轮次结束（对方在处理别的任务） | **不得**认定已消费 |
+| 2 | 回信已关联但未落地（`queued` / `dead_letter`） | **不得**认定已收到 |
+| 3 | 唯一候选收到无关反向消息 | **不得**静默关闭"明确回复"等待 |
+| 4 | 回信先发生、原请求后对账 | **不得**因 `updatedAt` 的对账时间误拒 |
+| 5 | 通知发送与持久化之间崩溃 | 恢复行为符合 §3.7.1 声明的交付保证 |
+
 ### 3.10 明确不做
 
 - **阻塞式 RPC**（`s2s_request` 发出去等回信）：不做。占用调用方轮次、收益与风险不匹配；
@@ -348,10 +457,15 @@ projection-cache: fromCache=N cachedSnapshot=M predecessor=P fallbackL3=K titleM
 2. `posts` 表的容量上限是否要可配（上游是配置项 `maxCapacity`）？倾向：配置项 + `LEDGER_LIMITS` 默认值。
 3. `scope=global` 与 `s2s_sessions all:true` 的跨工作区语义要对齐，还是先只做 `workspace`？倾向先只做 `workspace`。
 4. 上游若发布支持 0.3 的新版并修好 `session_call` 的送达语义，是否改回"两者共存"？暂不预设，按 §2.7 推进。
-5. **C1 前置**：`consumed` 的可验证消费证据到底是什么？现有实现里它是幽灵状态，需要一个**实测**的消费判据（或明确承认"消费不可观测"，改用 `acted` 承担该语义）。
-6. `deadlineAt` 默认值取多少、是否可配置？（要考虑对方是 dormant、需要被唤醒的情形。）
-7. 到期通知走哪条通道：只在 `s2s_status` 增加一行，还是也要一次用户可见提示？去重落在 `notifiedAt`。
-8. `auto_return` 的"唯一归属"判据能否成立——若不能，方案 C 就止步于"可观测"，不宣称"自动回传"。
+5. **`consumed`（已裁决）**：允许不可观测，**不阻塞 C2**；无证据时显式报
+   `unknown(consumption-unobservable)`；**禁止用 `acted` 冒充消费**。若要真正观测，
+   需另立专用判据并实测（C1 可开展，但不作为目标）。
+6. **`deadlineAt`（已裁决）**：从**原请求实际 `landed` 的时刻**（`requestLandedAt`）开始计时；
+   另设**投递等待上限**（尚未 `landed` 时走另一条超时）。**默认时长待实测**，不拍脑袋。
+7. **通知通道（已裁决）**：必须有**主动通知能力**，不能只靠查询；具体通道在 **C3 前验证**；
+   去重键为 `notificationId`，交付保证按 §3.7.1 声明。
+8. **`auto_return`（已裁决）**：维持 **C4 可行性审查**；**唯一归属不成立即放弃**，
+   方案 C 就止步于"可观测"，不宣称"自动回传"。
 
 ---
 
