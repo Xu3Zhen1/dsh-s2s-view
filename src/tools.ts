@@ -21,6 +21,7 @@ import type { S2sArchiveFilterState, S2sTargetClass } from './discovery.ts'
 import type { S2sLatestOfResult } from './discovery.ts'
 import { readHistory } from './history.ts'
 import { describeSessionActivity, type SessionQueryLike } from './activity.ts'
+import { computeExpectationStatus, describeExpectation, linkDecision } from './expectations.ts'
 import { projectionStatus } from './projection-read.ts'
 import { findSuccessor, normalizeSessionId } from './continuation.ts'
 import { ledgerDiagnostics, readClampedNextAttempts, readDrainRefusalOutcomes, readSelfCheckSkipped, recordFirstS2sToolCall, recordProbe, recordSelfCheckSkipped, recordSelfRefusalCancelFailure } from './ledger-diagnostics.ts'
@@ -634,6 +635,8 @@ export function buildTools(deps: { ctx: Context; broker: S2sBroker; discovery: S
         session_id: { type: 'string', description: 'Fallback exact session id (when a name is ambiguous).' },
         text: { type: 'string', required: true, description: 'Message text.' },
         reply_to: { type: 'string', description: 'Optional context label for the receiver.' },
+        expect_reply: { type: 'boolean', description: 'Open a request/reply expectation for this message. The receipt returns a requestId; nothing is ever reported as "replied" until a linked reply is confirmed landed in your own log. Check s2s_expectations.' },
+        reply_to_request_id: { type: 'string', description: 'Explicitly attach this message as the REPLY to that request id (from the requester receipt or s2s_expectations). An unknown id, or one belonging to a different session pair, is refused — it never degrades into an inferred link.' },
         from: { type: 'string', description: 'Optional sender label (defaults to your agent id).' },
         mode: {
           type: 'string',
@@ -695,6 +698,44 @@ export function buildTools(deps: { ctx: Context; broker: S2sBroker; discovery: S
               throw new S2sError('Refused: mode must be one of ' + S2S_DELIVERY_MODES.join(' / ') + ' (got ' + JSON.stringify(args.mode) + ').', 'S2S_INVALID_MESSAGE')
             }
             const msgId = 'm-' + Date.now() + '-' + Math.random().toString(36).slice(2, 8)
+            // C2: the caller's REAL session identity, never `args.from` (a free-text
+            // label the model can fill with anything). Every expectation and every
+            // link below is anchored to this id.
+            const callerId = exec.agent?.id === undefined ? undefined : String(exec.agent.id)
+            // Reply linking is decided BEFORE the row is recorded, so an invalid
+            // explicit id is refused without leaving a recorded message behind.
+            let replyLink: { requestId: string; source: 'explicit' | 'inferred' } | undefined
+            // A ledger double, or an older build, may not carry the expectation
+            // methods. That is "this host cannot answer", not a delivery failure:
+            // the send must still go out, and the receipt must say the feature is
+            // unsupported rather than invent an expectation.
+            const canReadExpectations = ledger !== undefined && ledger.isOpen
+              && typeof (ledger as { queryExpectations?: unknown }).queryExpectations === 'function'
+            if (args.reply_to_request_id !== undefined || callerId !== undefined) {
+              if (!canReadExpectations) {
+                if (args.reply_to_request_id !== undefined) {
+                  throw new S2sError('[S2S_EXPECTATION_UNVERIFIABLE] cannot verify reply_to_request_id: the ledger is not open on this host, so no expectation can be read.', 'S2S_INVALID_MESSAGE')
+                }
+              } else if (callerId !== undefined) {
+                // Direction: the expectation is [peer → me]; my reply travels [me → peer].
+                const open = await ledger.queryExpectations({ fromSessionId: resolved.sessionId, toSessionId: callerId })
+                if (args.reply_to_request_id !== undefined || open.length > 0) {
+                  const decision = linkDecision({
+                    ...(args.reply_to_request_id === undefined ? {} : { explicitRequestId: args.reply_to_request_id }),
+                    expectations: open,
+                    replyFromSessionId: callerId,
+                    replyToSessionId: resolved.sessionId,
+                    now: Date.now(),
+                  })
+                  if (decision.kind === 'invalid-explicit') {
+                    throw new S2sError('[S2S_EXPECTATION_INVALID] ' + decision.reason + ' (requestId=' + decision.requestId + '). Refused rather than guessed: an explicit id is never downgraded to an inferred link.', 'S2S_INVALID_MESSAGE')
+                  }
+                  if (decision.kind === 'explicit' || decision.kind === 'inferred') {
+                    replyLink = { requestId: decision.requestId, source: decision.kind }
+                  }
+                }
+              }
+            }
             // Item ①/④: a fallback match must be visible on the receipt, and this is
             // the receipt where it matters most — delivering to a session chosen by
             // prefix is exactly where an unstated approximation would be harmful.
@@ -704,7 +745,7 @@ export function buildTools(deps: { ctx: Context; broker: S2sBroker; discovery: S
             // diagnostics, so a budget/queue/delivery throw cannot erase the fact
             // that an unchecked send proceeded (review: the error path must keep
             // the skipped evidence; the exception itself is re-thrown unchanged).
-            const callerNote = selfCheckNote(exec) + followNote
+            let callerNote = selfCheckNote(exec) + followNote
             if (callerNote.length > 0) recordSelfCheckSkipped('s2s_message', resolved.sessionId)
             // Record before delivering: the row must exist for the delivery to
             // advance it, and a message that is lost mid-flight is exactly the one a
@@ -713,6 +754,42 @@ export function buildTools(deps: { ctx: Context; broker: S2sBroker; discovery: S
             const recorded = await noteLedger(ledger, 'record', function() {
               return ledger!.record({ msgId: msgId, from: from, to: args.name ?? args.session_id ?? resolved.sessionId, text: args.text, ...(args.reply_to === undefined ? {} : { replyTo: args.reply_to }) })
             })
+            // C2: a request opens an expectation once its row exists; a reply attaches
+            // to the peer's open expectation. Bookkeeping never outranks delivery — a
+            // persistence failure is reported on the receipt, not thrown — but it must
+            // be visible, so the receipt says exactly which state was reached.
+            let expectationNote = ''
+            if (recorded && ledger !== undefined && ledger.isOpen && callerId !== undefined) {
+              if (args.expect_reply === true) {
+                if (typeof (ledger as { recordExpectation?: unknown }).recordExpectation !== 'function') {
+                  expectationNote = '\n[s2s-expect] NOT opened: this ledger does not support expectations (no recordExpectation). The message still went out.'
+                } else {
+                  const requestId = 'req-' + Date.now() + '-' + Math.random().toString(36).slice(2, 8)
+                  try {
+                    await ledger.recordExpectation({ requestId: requestId, msgId: msgId, fromSessionId: callerId, toSessionId: resolved.sessionId, createdAt: Date.now() })
+                    expectationNote = '\n[s2s-expect] requestId=' + requestId + ' — a reply is AWAITED. Nothing reads as "replied" until a reply is linked AND confirmed landed in your own log; check s2s_expectations.'
+                  } catch (error) {
+                    expectationNote = '\n[s2s-expect] FAILED to open the expectation (' + String(error instanceof Error ? error.message : error) + ') — this message still went out, but no reply is awaited for it.'
+                  }
+                }
+              }
+              if (replyLink !== undefined) {
+                if (typeof (ledger as { linkExpectation?: unknown }).linkExpectation !== 'function') {
+                  expectationNote += '\n[s2s-expect] NOT linked: this ledger does not support expectations (no linkExpectation).'
+                } else {
+                  try {
+                    const linked = await ledger.linkExpectation(replyLink.requestId, { replyMsgId: msgId, source: replyLink.source, at: Date.now() })
+                    expectationNote += '\n[s2s-expect] linked to ' + replyLink.requestId + ' (' + replyLink.source + (linked.outcome === 'already-linked' ? ', already linked' : '') + '). '
+                      + (replyLink.source === 'inferred'
+                        ? 'This is a CANDIDATE link: it does not close the wait and does not stop the timeout.'
+                        : 'The request closes only once this reply is confirmed landed.')
+                  } catch (error) {
+                    expectationNote += '\n[s2s-expect] FAILED to link this message to ' + replyLink.requestId + ' (' + String(error instanceof Error ? error.message : error) + ').'
+                  }
+                }
+              }
+            }
+            callerNote += expectationNote
             let warn: string | undefined
             if (budget !== undefined) {
               // hop is 0 by design here: `maxHops` currently bounds only *forwarded*
@@ -1574,6 +1651,48 @@ if (clamps.length === 0) {
           }
         }
 
+        return { text: lines.join('\n') }
+      },
+    }),
+    defineTool({
+      name: 's2s_expectations',
+      description: 'List request/reply expectations (C2). Shows the reply OBSERVATION and the expectation LIFECYCLE as two separate readings: an `inferred` candidate is printed as a candidate and does NOT close the wait or stop the timeout; only an explicit link whose reply is confirmed landed in your own log shows `status=replied`. Use this instead of opening the peer session to find out whether a request was answered.',
+      parameters: {
+        request_id: { type: 'string', description: 'Optional: one request id from a send receipt.' },
+        session_id: { type: 'string', description: 'Optional: only expectations addressed to this session.' },
+      },
+      output: OUTPUT,
+      execute: async function(args) {
+        const asOf = new Date().toISOString()
+        const expectLedger = deps.ledger
+        if (expectLedger === undefined || !expectLedger.isOpen) {
+          return { text: 's2s_expectations: the ledger is not open on this host, so there is no expectation table to read. This is NOT "no expectations recorded". (as of ' + asOf + ')' }
+        }
+        if (typeof (expectLedger as { queryExpectations?: unknown }).queryExpectations !== 'function') {
+          return { text: 's2s_expectations: this ledger carries no expectation store (no queryExpectations), so the feature is UNAVAILABLE here. This is NOT "no expectations recorded". (as of ' + asOf + ')' }
+        }
+        const rows = await expectLedger.queryExpectations({
+          ...(args.request_id === undefined ? {} : { requestId: args.request_id }),
+          ...(args.session_id === undefined ? {} : { toSessionId: args.session_id }),
+        })
+        if (rows.length === 0) {
+          return { text: 's2s_expectations: no expectations recorded' + (args.request_id === undefined ? '' : ' for requestId=' + args.request_id) + '. (as of ' + asOf + ')\nA request is only recorded when its sender used `expect_reply: true`.' }
+        }
+        const lines: string[] = ['s2s_expectations: ' + rows.length + ' record(s), oldest first (as of ' + asOf + ')']
+        for (const record of rows) {
+          const requestRow = await expectLedger.get(record.msgId)
+          const linkedId = record.explicitReplyMsgId ?? record.inferredReplyMsgId ?? undefined
+          const replyRow = linkedId === undefined ? undefined : await expectLedger.get(linkedId)
+          const view = computeExpectationStatus(record, {
+            now: Date.now(),
+            requestLanded: requestRow?.status === 'landed',
+            // `undefined` when the linked row is missing: "could not read" is not
+            // "not landed", and the view keeps those apart.
+            replyLanded: linkedId === undefined ? undefined : replyRow === undefined ? undefined : replyRow.status === 'landed',
+          })
+          lines.push('')
+          for (const line of describeExpectation(view)) lines.push(line)
+        }
         return { text: lines.join('\n') }
       },
     }),

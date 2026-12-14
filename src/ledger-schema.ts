@@ -17,6 +17,7 @@
 
 import { z } from 'zod'
 import { defineDomain, domainTable } from '@deepseek-ai/dsh-storage-domain'
+import { expectationRecordSchema, type ExpectationRecord } from './expectations.ts'
 
 /** Domain name; also the backend unit name. Must match the storage `UNIT_NAME_RE`. */
 export const LEDGER_DOMAIN = 's2s'
@@ -29,6 +30,15 @@ export const MESSAGES_TABLE = 'messages'
 
 /** Table holding the session index cache. */
 export const SESSIONS_TABLE = 'sessions'
+
+/**
+ * Table holding request/reply expectations (C2).
+ *
+ * A **new independent table**, which per §3.6.1 of the plan is not a breaking
+ * layout change: `LEDGER_DOMAIN_VERSION` stays put, and the migration check is
+ * "the old ledger still opens and old messages still read back".
+ */
+export const EXPECTATIONS_TABLE = 'expectations'
 
 /**
  * Message lifecycle states.
@@ -272,6 +282,7 @@ export const ledgerDomain = defineDomain({
     // ids. Caught by `pnpm run typecheck` the moment the ledger used the table.
     [MESSAGES_TABLE]: domainTable<string, MessageRecord>(messageRecordSchema),
     [SESSIONS_TABLE]: domainTable<string, SessionRecord>(sessionRecordSchema),
+    [EXPECTATIONS_TABLE]: domainTable<string, ExpectationRecord>(expectationRecordSchema),
   },
 })
 
@@ -279,4 +290,5 @@ export const ledgerDomain = defineDomain({
 export type LedgerTables = {
   readonly messages: MessageRecord
   readonly sessions: SessionRecord
+  readonly expectations: ExpectationRecord
 }

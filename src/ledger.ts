@@ -26,10 +26,12 @@ import {
   MESSAGES_TABLE,
   MESSAGE_STATUSES,
   TERMINAL_STATUSES,
+  EXPECTATIONS_TABLE,
   ledgerDomain,
   type MessageRecord,
   type MessageStatus,
 } from './ledger-schema.ts'
+import type { ExpectationRecord, LinkSource } from './expectations.ts'
 
 /**
  * Run a ledger write **without ever failing the caller**.
@@ -1966,6 +1968,101 @@ export class S2sLedger extends Service {
     const limit = LEDGER_LIMITS.textMaxChars
     if (text.length <= limit) return { text, truncated: false }
     return { text: text.slice(0, limit), truncated: true }
+  }
+
+  // ---------------------------------------------------------------------
+  // Expectations (C2). A separate table, so the message state machine is
+  // untouched: delivery and the request/reply lifecycle never share a row.
+  // ---------------------------------------------------------------------
+
+  /**
+   * Persist a new expectation. Callers must have validated the pair first:
+   * `fromSessionId` is the real requester identity, `toSessionId` the resolved
+   * target — never the free-text `from` label (plan §3.4 item ②).
+   * @param input - request identity and its initiation time.
+   */
+  async recordExpectation(input: {
+    requestId: string
+    msgId: string
+    fromSessionId: string
+    toSessionId: string
+    createdAt: number
+  }): Promise<void> {
+    const row: ExpectationRecord = {
+      requestId: input.requestId,
+      msgId: input.msgId,
+      fromSessionId: input.fromSessionId,
+      toSessionId: input.toSessionId,
+      createdAt: input.createdAt,
+      requestLandedAt: null,
+      overdueAt: null,
+      inferredReplyMsgId: null,
+      explicitReplyMsgId: null,
+      replyLandedAt: null,
+      cancelledAt: null,
+      linkHistory: [],
+      revision: 0,
+    }
+    await this.opened().table(EXPECTATIONS_TABLE).put(row.requestId, row)
+  }
+
+  /** One expectation by request id. */
+  async getExpectation(requestId: string): Promise<ExpectationRecord | undefined> {
+    return this.opened().table(EXPECTATIONS_TABLE).get(requestId)
+  }
+
+  /** Expectations matching a filter, oldest first. */
+  async queryExpectations(q: {
+    requestId?: string
+    msgId?: string
+    fromSessionId?: string
+    toSessionId?: string
+  } = {}): Promise<ExpectationRecord[]> {
+    const out: ExpectationRecord[] = []
+    for (const [, row] of this.opened().table(EXPECTATIONS_TABLE).entries()) {
+      if (q.requestId !== undefined && row.requestId !== q.requestId) continue
+      if (q.msgId !== undefined && row.msgId !== q.msgId) continue
+      if (q.fromSessionId !== undefined && row.fromSessionId !== q.fromSessionId) continue
+      if (q.toSessionId !== undefined && row.toSessionId !== q.toSessionId) continue
+      out.push({ ...row })
+    }
+    out.sort((a, b) => a.createdAt === b.createdAt
+      ? (a.requestId < b.requestId ? -1 : a.requestId > b.requestId ? 1 : 0)
+      : a.createdAt - b.createdAt)
+    return out
+  }
+
+  /**
+   * Attach a reply to an expectation.
+   *
+   * Idempotent: replaying the same `(source, replyMsgId)` returns `already-linked`
+   * and writes nothing, so a re-run reconcile or a restart replay cannot
+   * double-close a request or append a duplicate history entry (plan §3.4.1 ⑨).
+   * An explicit link may supersede an inferred candidate, but the inferred field
+   * and its history entry stay — the earlier evidence is not erased.
+   * @param requestId - target expectation.
+   * @param input - reply msgId, link source, and decision time.
+   * @returns the structured outcome; never throws for a benign miss.
+   */
+  async linkExpectation(
+    requestId: string,
+    input: { replyMsgId: string; source: LinkSource; at: number },
+  ): Promise<{ outcome: 'linked' | 'already-linked' | 'not-found' | 'cancelled' }> {
+    return this.serialize(async () => {
+      const table = this.opened().table(EXPECTATIONS_TABLE)
+      const row = table.get(requestId)
+      if (row === undefined) return { outcome: 'not-found' as const }
+      if (row.cancelledAt != null) return { outcome: 'cancelled' as const }
+      const previous = input.source === 'explicit' ? row.explicitReplyMsgId : row.inferredReplyMsgId
+      if (previous === input.replyMsgId) return { outcome: 'already-linked' as const }
+      const entry = input.source + ':' + input.replyMsgId + '@' + input.at
+      const history = row.linkHistory.includes(entry) ? row.linkHistory : [...row.linkHistory, entry]
+      const next: ExpectationRecord = input.source === 'explicit'
+        ? { ...row, explicitReplyMsgId: input.replyMsgId, linkHistory: history, revision: (row.revision ?? 0) + 1 }
+        : { ...row, inferredReplyMsgId: input.replyMsgId, linkHistory: history, revision: (row.revision ?? 0) + 1 }
+      await table.put(requestId, next)
+      return { outcome: 'linked' as const }
+    })
   }
 }
 
