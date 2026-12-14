@@ -21,7 +21,7 @@ import type { S2sArchiveFilterState, S2sTargetClass } from './discovery.ts'
 import type { S2sLatestOfResult } from './discovery.ts'
 import { readHistory } from './history.ts'
 import { describeSessionActivity, type SessionQueryLike } from './activity.ts'
-import { computeExpectationStatus, describeExpectation, linkDecision } from './expectations.ts'
+import { computeExpectationStatus, describeExpectation, describeNotificationLine, linkDecision } from './expectations.ts'
 import { projectionStatus } from './projection-read.ts'
 import { findSuccessor, normalizeSessionId } from './continuation.ts'
 import { ledgerDiagnostics, readClampedNextAttempts, readDrainRefusalOutcomes, readSelfCheckSkipped, recordFirstS2sToolCall, recordProbe, recordSelfCheckSkipped, recordSelfRefusalCancelFailure } from './ledger-diagnostics.ts'
@@ -1132,6 +1132,29 @@ export function buildTools(deps: { ctx: Context; broker: S2sBroker; discovery: S
           lines.push('ledger: open (backend=' + String(ledger.backend) + ').')
         }
 
+        // ★ C3 overdue sweep, stated explicitly. From the outside "no notice
+        // arrived" and "the sweep never ran" look identical, so the timer reports
+        // its own state — and the delivery guarantee is declared here rather than
+        // implied (§3.7.1: at-least-once, with a duplicate window).
+        if (ledger !== undefined && ledger.isOpen && typeof (ledger as { queryNotifications?: unknown }).queryNotifications === 'function') {
+          const tasks = await ledger.queryNotifications()
+          const pendingTasks = tasks.filter(function(t) { return t.state === 'pending' }).length
+          const deliveredTasks = tasks.length - pendingTasks
+          const sweep = deps.ctx.get('s2sExpectations') as {
+            status?: () => { timerArmed: boolean; intervalMs: number; ticks: number; lastTickAt?: number; lastResult?: unknown }
+          } | undefined
+          const self = typeof sweep?.status === 'function' ? sweep.status() : undefined
+          lines.push('expectations: ' + deliveredTasks + ' notice(s) delivered, ' + pendingTasks + ' pending; deadline='
+            + Math.round(ledger.expectationDeadlineMs / 1000) + 's from landing. Delivery guarantee: at-least-once '
+            + '(task written before the send, marked after; a repeat is possible in that window, a silent drop is not).')
+          lines.push('  sweep: ' + (self === undefined
+            ? 'NOT MOUNTED — deadlines never advance without a status read'
+            : self.timerArmed
+              ? 'armed every ' + self.intervalMs + 'ms, ticks=' + self.ticks
+                + (self.lastTickAt === undefined ? ', NOT RUN YET in this process' : ', last=' + new Date(self.lastTickAt).toISOString() + ' ' + JSON.stringify(self.lastResult ?? {}))
+              : 'OFF (timerIntervalMs=0 — driven explicitly, e.g. by tests)'))
+        }
+
         // ★ Untracked deliveries — the read-back for a failure that used to be
         // invisible. `markInboxed()` warns through the plugin logger when its row
         // is missing, and that logger is never persisted, so "the delivery was
@@ -1737,6 +1760,14 @@ if (clamps.length === 0) {
           })
           lines.push('')
           for (const line of describeExpectation(view)) lines.push(line)
+          // C3: the notification task is the evidence behind "a notice was sent".
+          // Shown per record so a delivered notice and a still-pending one differ.
+          if (typeof (expectLedger as { queryNotifications?: unknown }).queryNotifications === 'function') {
+            const tasks = await expectLedger.queryNotifications({ requestId: record.requestId })
+            for (const task of tasks) lines.push('notification: ' + describeNotificationLine(task))
+          } else if (record.notificationId != null) {
+            lines.push('notification: ' + record.notificationId + ' (this ledger carries no task table — delivery state unreadable)')
+          }
         }
         return { text: lines.join('\n') }
       },

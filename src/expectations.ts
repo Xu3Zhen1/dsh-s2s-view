@@ -56,6 +56,21 @@ export const expectationRecordSchema = z.object({
   createdAt: z.number(),
   /** When the request itself was confirmed landed, if it ever was. */
   requestLandedAt: z.number().nullish(),
+  /**
+   * Absolute deadline, materialized when the landing time becomes known.
+   * Nullish so rows written before C3 (and rows whose request never landed) load
+   * unchanged — additive field, no domain version bump (§3.6.1).
+   */
+  deadlineAt: z.number().nullish(),
+  /**
+   * Stable idempotency key for the overdue notification (§3.7.1). Derived from
+   * `requestId`, so a replayed sweep produces the same key rather than a new one.
+   */
+  notificationId: z.string().nullish(),
+  /** When the notification was last confirmed handed over (readable evidence). */
+  notifiedAt: z.number().nullish(),
+  /** Notification delivery attempts; >1 is an allowed, observable repeat window. */
+  notifyAttempts: z.number().int().min(0).default(0),
   /** When this expectation became overdue; kept even after a late reply. */
   overdueAt: z.number().nullish(),
   /** Inferred candidate reply (never closes the wait on its own). */
@@ -248,4 +263,107 @@ export function describeExpectation(view: ExpectationView): readonly string[] {
     lines.push('overdueAt:   ' + new Date(view.overdueAt).toISOString() + ' (kept even after a late reply)')
   }
   return lines
+}
+
+// ---------------------------------------------------------------------------
+// C3 — overdue detection and the notification task (§3.7 / §3.7.1).
+//
+// Two crash windows make `notifiedAt` alone unusable: sending then dying before
+// the marker re-notifies; marking then dying before the send notifies never.
+// The fix is a persisted task whose lifecycle is "write pending -> send -> mark
+// delivered", which can only ever repeat, never silently drop:
+//
+//   at-least-once, with a declared duplicate window (send .. mark)
+//
+// Nothing here may claim exactly-once, because the channel guarantees none.
+// ---------------------------------------------------------------------------
+
+/** Notification kind, carried in the delivered text so a reader can tell it apart. */
+export const NOTIFICATION_KIND = 's2s-expect-overdue'
+
+/**
+ * Stable idempotency key for one request's notification.
+ * Derived, not random: a replayed sweep must produce the same key.
+ * @param requestId - the expectation's request id.
+ */
+export function notificationIdFor(requestId: string): string {
+  return 'notif-' + requestId
+}
+
+/**
+ * The deadline actually in force.
+ * Prefers the materialized `deadlineAt`; otherwise derives from the **landing**
+ * time (never the reconcile moment, §3.3.1), falling back to creation for a row
+ * whose request has not landed (such a row is never judged overdue anyway).
+ * @param record - the stored expectation.
+ * @param deadlineMs - configured deadline length.
+ */
+export function deadlineFor(record: ExpectationRecord, deadlineMs: number): number {
+  if (record.deadlineAt != null) return record.deadlineAt
+  return (record.requestLandedAt ?? record.createdAt) + deadlineMs
+}
+
+/** Whether this expectation should become overdue now, and why/why not. */
+export interface OverdueDecision {
+  readonly due: boolean
+  readonly reason: string
+}
+
+/**
+ * Decide whether an overdue transition is due.
+ *
+ * Four exclusions, each with its own reason so a reader can tell "not yet" from
+ * "never" — a bare boolean would collapse them (G9):
+ * cancelled; already overdue; an explicit reply already landed (the wait closed);
+ * and a request that never landed (the clock never started, §4 ruling 6).
+ * An `inferred` reply is deliberately **not** an exclusion: it does not stop the
+ * timeout (§3.3.2).
+ * @param record - the stored expectation.
+ * @param input - read-time facts and the configured deadline.
+ */
+export function overdueDecision(record: ExpectationRecord, input: {
+  readonly now: number
+  readonly deadlineMs: number
+  readonly requestLanded: boolean
+  /** `undefined` means "could not read" — treated as not landed (never as landed). */
+  readonly explicitReplyLanded: boolean | undefined
+}): OverdueDecision {
+  if (record.cancelledAt != null) return { due: false, reason: 'cancelled' }
+  if (record.overdueAt != null) return { due: false, reason: 'already-overdue' }
+  if (record.explicitReplyMsgId != null && input.explicitReplyLanded === true) {
+    return { due: false, reason: 'explicit reply landed — the wait closed' }
+  }
+  if (!input.requestLanded) return { due: false, reason: 'request-not-landed (the clock has not started)' }
+  const deadline = deadlineFor(record, input.deadlineMs)
+  if (input.now < deadline) return { due: false, reason: 'before deadline (' + new Date(deadline).toISOString() + ')' }
+  return { due: true, reason: 'past deadline with no explicitly linked reply landed before it' }
+}
+
+/**
+ * The delivered text for one notification.
+ * Says what happened, that it needs no action, and that a late explicit reply
+ * still closes the wait — so the reader does not reply merely to stop a timer.
+ * @param record - the expectation that went overdue.
+ * @param deadline - the deadline that passed.
+ */
+export function notificationText(record: ExpectationRecord, deadline: number): string {
+  return '[s2s-expect] requestId=' + record.requestId + ' (' + NOTIFICATION_KIND + ') — the request landed but no explicitly linked reply landed before the deadline '
+    + new Date(deadline).toISOString() + '. The wait is now OVERDUE.\n'
+    + 'This notice needs no action. A reply that arrives later still closes the request as replied(late), and the overdue moment is kept.\n'
+    + 'Check with s2s_expectations(request_id=' + record.requestId + ').'
+}
+
+/** One persisted notification task, printable. */
+export function describeNotificationLine(row: {
+  readonly notificationId: string
+  readonly requestId: string
+  readonly state: 'pending' | 'delivered'
+  readonly attempts: number
+  readonly lastAttemptAt?: number | null | undefined
+  readonly deliveredAt?: number | null | undefined
+  readonly lastError?: string | null | undefined
+}): string {
+  const when = row.deliveredAt != null ? new Date(row.deliveredAt).toISOString() : (row.lastAttemptAt != null ? new Date(row.lastAttemptAt).toISOString() : 'never')
+  return '  ' + row.notificationId + '  ' + row.state + '  attempts=' + row.attempts + '  last=' + when
+    + (row.lastError == null ? '' : '  lastError=' + row.lastError)
 }

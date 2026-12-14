@@ -15,6 +15,7 @@ import { S2sBudget, type BudgetConfig } from './budget.ts'
 import { buildSemanticJudge } from './judge.ts'
 import { S2sScheduleService, type ScheduleConfig } from './schedule.ts'
 import { S2sLedger, type LedgerConfig } from './ledger.ts'
+import { S2sExpectationsService, type ExpectationsConfig } from './expectations-timer.ts'
 import { S2sLineage } from './lineage.ts'
 import { LEDGER_READY_MAX_TURNS, ledgerDiagnostics, recordProbe, waitForLedger } from './ledger-diagnostics.ts'
 import * as toolsPlugin from './tools.ts'
@@ -32,6 +33,9 @@ export { S2sMailbox } from './mailbox.ts'
 export type { MailboxEntry } from './mailbox.ts'
 export { S2sBudget } from './budget.ts'
 export type { BudgetConfig } from './budget.ts'
+export { S2sLedger } from './ledger.ts'
+export { S2sExpectationsService } from './expectations-timer.ts'
+export type { ExpectationsConfig, ExpectationTickResult, ExpectationsStatus } from './expectations-timer.ts'
 export { S2sScheduleService } from './schedule.ts'
 export type { ScheduleConfig } from './schedule.ts'
 
@@ -48,6 +52,11 @@ export interface Config {
   readonly schedule?: ScheduleConfig
   /** Ledger tuning. `timerIntervalMs: 0` disables the automatic sweep (tests). */
   readonly ledger?: LedgerConfig
+  /**
+   * C3 overdue sweep: how often to check, and how long a reply may take.
+   * `timerIntervalMs: 0` disables the timer (tests drive `tick()`).
+   */
+  readonly expectations?: ExpectationsConfig & { deadlineMs?: number }
 }
 
 /**
@@ -79,7 +88,19 @@ export function apply(ctx: Context, config: Config = {}): void {
   if (config.schedule !== undefined) {
     ctx.plugin(S2sScheduleService, config.schedule)
   }
-  ctx.plugin(S2sLedger, config.ledger ?? {})
+  const ledgerConfig: LedgerConfig = {
+    ...(config.ledger ?? {}),
+    // The deadline length is an expectations concern, but the ledger materializes
+    // `deadlineAt` at landing time, so it has to know the same number. One config
+    // value, one owner: `expectations.deadlineMs`.
+    ...(config.expectations?.deadlineMs === undefined ? {} : { expectationDeadlineMs: config.expectations.deadlineMs }),
+  }
+  ctx.plugin(S2sLedger, ledgerConfig)
+  // C3: the overdue sweep. Mounted unconditionally — a host whose ledger never
+  // opens gets a reported `ledger-not-open` tick result, never silence.
+  ctx.plugin(S2sExpectationsService, {
+    ...(config.expectations?.timerIntervalMs === undefined ? {} : { timerIntervalMs: config.expectations.timerIntervalMs }),
+  })
   // T15/P3: lineage over the host's `sessionQuery.traceSession()`.
   //
   // Mounted unconditionally: the service degrades to `session-query-absent` on a

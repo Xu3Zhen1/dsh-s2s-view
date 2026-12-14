@@ -27,11 +27,13 @@ import {
   MESSAGE_STATUSES,
   TERMINAL_STATUSES,
   EXPECTATIONS_TABLE,
+  NOTIFICATIONS_TABLE,
   ledgerDomain,
   type MessageRecord,
   type MessageStatus,
+  type NotificationRecord,
 } from './ledger-schema.ts'
-import type { ExpectationRecord, LinkSource } from './expectations.ts'
+import { EXPECTATION_DEADLINE_MS, deadlineFor, notificationIdFor, overdueDecision, type ExpectationRecord, type LinkSource } from './expectations.ts'
 
 /**
  * Run a ledger write **without ever failing the caller**.
@@ -419,6 +421,12 @@ export interface LedgerConfig {
    * with a pinned clock instead of waiting on wall time.
    */
   readonly timerIntervalMs?: number
+  /**
+   * Deadline length for an expectation, measured from the request's **landing**
+   * (§4 ruling 6). Defaults to `EXPECTATION_DEADLINE_MS`; kept configurable so a
+   * deployment can shorten it, and so a live check does not need a ten-minute wait.
+   */
+  readonly expectationDeadlineMs?: number
 }
 
 export class S2sLedger extends Service {
@@ -502,6 +510,7 @@ export class S2sLedger extends Service {
   constructor(ctx: Context, config: LedgerConfig = {}) {
     super(ctx, 's2sLedger')
     this.timerIntervalMs = config.timerIntervalMs ?? LEDGER_LIMITS.sweepIntervalMs
+    this.expectationDeadlineMs = config.expectationDeadlineMs ?? EXPECTATION_DEADLINE_MS
     if (this.timerIntervalMs > 0) {
       this.armedAt = Date.now()
       this.timer = setInterval(() => {
@@ -599,6 +608,9 @@ export class S2sLedger extends Service {
   }
 
   private readonly timerIntervalMs: number
+
+  /** Deadline length for expectations (C3). */
+  readonly expectationDeadlineMs: number
 
   /**
    * When the sweep timer was armed. The timer's first tick is one full interval
@@ -1644,8 +1656,14 @@ export class S2sLedger extends Service {
       // The `seq` of the log record that carries each msgId, which is exactly what
       // `landedSeq` means.
       const seqByMsgId = new Map<string, number>()
+      // The record's own `time`, kept alongside the seq: a deadline anchored on the
+      // reconcile moment would move whenever someone happened to reconcile, which
+      // is exactly what §3.3.1 forbids.
+      const atByMsgId = new Map<string, number>()
       for (const entry of entries ?? []) {
-        if (entry.msgId !== undefined && entry.seq !== undefined) seqByMsgId.set(entry.msgId, entry.seq)
+        if (entry.msgId === undefined || entry.seq === undefined) continue
+        seqByMsgId.set(entry.msgId, entry.seq)
+        if (typeof entry.at === 'number') atByMsgId.set(entry.msgId, entry.at)
       }
       // ★ The log's own high-water mark, for the skip judgement below. Taken
       // from the same read that failed to find the msgId, so the comparison is
@@ -1743,6 +1761,13 @@ export class S2sLedger extends Service {
         // pass moved the row first, so reporting it here would overstate what
         // this pass did (I1).
         if (wrote) landed += 1
+        // C3: a landing is also the moment a request's deadline clock starts.
+        // Only a stuck landing counts (a refused CAS means another pass owns the
+        // row), and the time is the log record's own, never this pass's `now`.
+        if (wrote) {
+          const landedAt = atByMsgId.get(row.msgId)
+          if (landedAt !== undefined) await this.applyRequestLanded(row.msgId, landedAt, this.expectationDeadlineMs)
+        }
       }
       return {
         sessionId,
@@ -1995,6 +2020,10 @@ export class S2sLedger extends Service {
       toSessionId: input.toSessionId,
       createdAt: input.createdAt,
       requestLandedAt: null,
+      deadlineAt: null,
+      notificationId: null,
+      notifiedAt: null,
+      notifyAttempts: 0,
       overdueAt: null,
       inferredReplyMsgId: null,
       explicitReplyMsgId: null,
@@ -2098,6 +2127,201 @@ export class S2sLedger extends Service {
       }
       await table.put(requestId, next)
       return { outcome: 'cancelled' as const }
+    })
+  }
+
+  // ---------------------------------------------------------------------
+  // C3 — the overdue sweep and the durable notification task (§3.7 / §3.7.1)
+  //
+  // The sweep runs from a timer, not from a status read: a deadline that only
+  // advances when someone asks is documentation, not behaviour. Each due
+  // expectation gets `overdueAt` persisted **and** one notification task written
+  // `pending`, the task is only marked `delivered` after the send — so a crash
+  // can repeat a notice, never lose one.
+  // ---------------------------------------------------------------------
+
+  /**
+   * Record when a request actually landed, and materialize its deadline.
+   *
+   * The caller passes the **log record's own time**, never the reconcile moment:
+   * reconciling an old row later must not move a deadline (§3.3.1 — `updatedAt`
+   * records the check, not the event).
+   * @param msgId - the request message's id.
+   * @param landedAt - epoch ms from the target log's record.
+   * @param deadlineMs - configured deadline length.
+   * @returns how many expectation rows were updated.
+   */
+  async markRequestLanded(msgId: string, landedAt: number, deadlineMs: number): Promise<number> {
+    return this.serialize(async () => this.applyRequestLanded(msgId, landedAt, deadlineMs))
+  }
+
+  /**
+   * The unsynchronized half of `markRequestLanded`.
+   * `reconcile()` already runs inside the serialization chain; calling the public
+   * method from there would await a link queued behind itself (a deadlock), so the
+   * pass uses this one directly.
+   */
+  private async applyRequestLanded(msgId: string, landedAt: number, deadlineMs: number): Promise<number> {
+    const table = this.opened().table(EXPECTATIONS_TABLE)
+    let marked = 0
+    for (const [, row] of [...table.entries()]) {
+      if (row.msgId !== msgId) continue
+      if (row.requestLandedAt != null) continue
+      await table.put(row.requestId, {
+        ...row,
+        requestLandedAt: landedAt,
+        deadlineAt: row.deadlineAt ?? landedAt + deadlineMs,
+        revision: (row.revision ?? 0) + 1,
+      })
+      marked += 1
+    }
+    return marked
+  }
+
+  /**
+   * Advance every due expectation to overdue and enqueue its notification task.
+   *
+   * Idempotent: a second pass sees `overdueAt` set and the task already persisted,
+   * so nothing is enqueued twice. `skipped` counts rows examined and **not** due,
+   * kept separate from `marked` so "nothing happened" is not read as "sweep did
+   * not run" (G9).
+   * @param now - epoch ms of this pass.
+   * @param deadlineMs - configured deadline length.
+   */
+  async sweepOverdueExpectations(now: number, deadlineMs: number): Promise<{
+    marked: number
+    enqueued: number
+    alreadyOverdue: number
+    skipped: number
+  }> {
+    return this.serialize(async () => {
+      const expTable = this.opened().table(EXPECTATIONS_TABLE)
+      const msgTable = this.opened().table(MESSAGES_TABLE)
+      const notifTable = this.opened().table(NOTIFICATIONS_TABLE)
+      let marked = 0
+      let enqueued = 0
+      let alreadyOverdue = 0
+      let skipped = 0
+      for (const [, row] of [...expTable.entries()]) {
+        const requestRow = msgTable.get(row.msgId)
+        const requestLanded = requestRow?.status === 'landed' || requestRow?.status === 'consumed'
+        const explicitRow = row.explicitReplyMsgId == null ? undefined : msgTable.get(row.explicitReplyMsgId)
+        const explicitReplyLanded = row.explicitReplyMsgId == null ? undefined : explicitRow?.status === 'landed'
+        if (row.overdueAt != null) alreadyOverdue += 1
+        const decision = overdueDecision(row, { now, deadlineMs, requestLanded, explicitReplyLanded })
+        if (!decision.due) {
+          if (row.overdueAt == null) skipped += 1
+          continue
+        }
+        const deadline = deadlineFor(row, deadlineMs)
+        const notificationId = row.notificationId ?? notificationIdFor(row.requestId)
+        await expTable.put(row.requestId, {
+          ...row,
+          overdueAt: deadline,
+          deadlineAt: row.deadlineAt ?? deadline,
+          notificationId,
+          revision: (row.revision ?? 0) + 1,
+        })
+        marked += 1
+        if (notifTable.get(notificationId) === undefined) {
+          const task: NotificationRecord = {
+            notificationId,
+            requestId: row.requestId,
+            fromSessionId: row.fromSessionId,
+            toSessionId: row.toSessionId,
+            createdAt: now,
+            dueAt: deadline,
+            state: 'pending',
+            attempts: 0,
+            lastAttemptAt: null,
+            deliveredAt: null,
+            lastError: null,
+            revision: 0,
+          }
+          await notifTable.put(notificationId, task)
+          enqueued += 1
+        }
+      }
+      return { marked, enqueued, alreadyOverdue, skipped }
+    })
+  }
+
+  /** Every notification task that still needs a send, oldest deadline first. */
+  async pendingNotifications(): Promise<NotificationRecord[]> {
+    const out: NotificationRecord[] = []
+    for (const [, row] of this.opened().table(NOTIFICATIONS_TABLE).entries()) {
+      if (row.state === 'pending') out.push({ ...row })
+    }
+    out.sort((a, b) => a.dueAt === b.dueAt ? (a.notificationId < b.notificationId ? -1 : 1) : a.dueAt - b.dueAt)
+    return out
+  }
+
+  /** Notification tasks matching a filter, oldest first (for status/listing). */
+  async queryNotifications(q: { notificationId?: string; requestId?: string; state?: 'pending' | 'delivered' } = {}): Promise<NotificationRecord[]> {
+    const out: NotificationRecord[] = []
+    for (const [, row] of this.opened().table(NOTIFICATIONS_TABLE).entries()) {
+      if (q.notificationId !== undefined && row.notificationId !== q.notificationId) continue
+      if (q.requestId !== undefined && row.requestId !== q.requestId) continue
+      if (q.state !== undefined && row.state !== q.state) continue
+      out.push({ ...row })
+    }
+    out.sort((a, b) => a.createdAt === b.createdAt ? (a.notificationId < b.notificationId ? -1 : 1) : a.createdAt - b.createdAt)
+    return out
+  }
+
+  /**
+   * Count one delivery attempt **before** sending.
+   * Incremented up front on purpose: if the process dies mid-send, the persisted
+   * attempt count still says a send may have happened, so the retry is honestly
+   * visible as a possible repeat rather than a "first" attempt.
+   */
+  async beginNotificationAttempt(notificationId: string, at: number): Promise<NotificationRecord | undefined> {
+    return this.serialize(async () => {
+      const table = this.opened().table(NOTIFICATIONS_TABLE)
+      const row = table.get(notificationId)
+      if (row === undefined) return undefined
+      const next: NotificationRecord = {
+        ...row,
+        attempts: row.attempts + 1,
+        lastAttemptAt: at,
+        lastError: null,
+        revision: (row.revision ?? 0) + 1,
+      }
+      await table.put(notificationId, next)
+      return next
+    })
+  }
+
+  /** Mark a notification delivered (and mirror the fact onto its expectation). */
+  async markNotificationDelivered(notificationId: string, at: number): Promise<boolean> {
+    return this.serialize(async () => {
+      const table = this.opened().table(NOTIFICATIONS_TABLE)
+      const row = table.get(notificationId)
+      if (row === undefined) return false
+      if (row.state === 'delivered') return false
+      await table.put(notificationId, {
+        ...row,
+        state: 'delivered',
+        deliveredAt: at,
+        lastError: null,
+        revision: (row.revision ?? 0) + 1,
+      })
+      const expTable = this.opened().table(EXPECTATIONS_TABLE)
+      const exp = expTable.get(row.requestId)
+      if (exp !== undefined) {
+        await expTable.put(exp.requestId, { ...exp, notifiedAt: at, revision: (exp.revision ?? 0) + 1 })
+      }
+      return true
+    })
+  }
+
+  /** Record a failed attempt's reason. The task stays `pending`, so it retries. */
+  async markNotificationFailed(notificationId: string, error: string): Promise<void> {
+    await this.serialize(async () => {
+      const table = this.opened().table(NOTIFICATIONS_TABLE)
+      const row = table.get(notificationId)
+      if (row === undefined) return
+      await table.put(notificationId, { ...row, lastError: error, revision: (row.revision ?? 0) + 1 })
     })
   }
 }

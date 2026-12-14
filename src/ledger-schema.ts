@@ -41,6 +41,42 @@ export const SESSIONS_TABLE = 'sessions'
 export const EXPECTATIONS_TABLE = 'expectations'
 
 /**
+ * Table holding persisted notification tasks (C3).
+ *
+ * The row is written **before** the send and marked delivered **after** it, so a
+ * crash can only repeat a notification, never lose one. That is the at-least-once
+ * guarantee §3.7.1 requires, and the reason this is a table rather than a
+ * `notifiedAt` flag on the expectation.
+ */
+export const NOTIFICATIONS_TABLE = 'notifications'
+
+/**
+ * One notification task: write `pending`, attempt delivery, then mark
+ * `delivered`. `attempts > 1` is the measurable duplicate window.
+ */
+export const notificationRecordSchema = z.object({
+  /** `notif-<requestId>` — stable idempotency key (§3.7.1). */
+  notificationId: z.string().min(1),
+  requestId: z.string().min(1),
+  /** Recipient: the session that is waiting for the reply. */
+  fromSessionId: z.string().min(1),
+  /** The peer that did not reply in time (kept for the text/diagnosis). */
+  toSessionId: z.string().min(1),
+  createdAt: z.number(),
+  /** When the deadline passed (the notification is not due before this). */
+  dueAt: z.number(),
+  state: z.enum(['pending', 'delivered']),
+  attempts: z.number().int().min(0).default(0),
+  lastAttemptAt: z.number().nullish(),
+  deliveredAt: z.number().nullish(),
+  lastError: z.string().nullish(),
+  revision: z.number().int().min(0).default(0),
+})
+
+/** One notification task row. */
+export type NotificationRecord = z.infer<typeof notificationRecordSchema>
+
+/**
  * Message lifecycle states.
  *
  * This is the **single definition** of the state set (the plan's §12.3 state
@@ -283,6 +319,7 @@ export const ledgerDomain = defineDomain({
     [MESSAGES_TABLE]: domainTable<string, MessageRecord>(messageRecordSchema),
     [SESSIONS_TABLE]: domainTable<string, SessionRecord>(sessionRecordSchema),
     [EXPECTATIONS_TABLE]: domainTable<string, ExpectationRecord>(expectationRecordSchema),
+    [NOTIFICATIONS_TABLE]: domainTable<string, NotificationRecord>(notificationRecordSchema),
   },
 })
 
@@ -291,4 +328,5 @@ export type LedgerTables = {
   readonly messages: MessageRecord
   readonly sessions: SessionRecord
   readonly expectations: ExpectationRecord
+  readonly notifications: NotificationRecord
 }
