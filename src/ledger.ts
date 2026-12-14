@@ -2064,6 +2064,42 @@ export class S2sLedger extends Service {
       return { outcome: 'linked' as const }
     })
   }
+
+  /**
+   * Cancel an expectation: the requester no longer waits for it.
+   *
+   * This exists so ambiguity has a **resolvable** cause: inference refuses to
+   * guess between several open requests (by design), and without a way to close
+   * a stale request by hand, one abandoned probe blocks inference for every later
+   * request from the same pair forever. Cancelling also removes the row from
+   * inference candidacy and from overdue accounting.
+   *
+   * A `replied` expectation is refused: cancelling it would erase a confirmed
+   * answer. A `cancelled` one is idempotent.
+   * @param requestId - target expectation.
+   * @param at - decision time.
+   * @returns the structured outcome.
+   */
+  async cancelExpectation(
+    requestId: string,
+    at: number,
+  ): Promise<{ outcome: 'cancelled' | 'already-cancelled' | 'not-found' | 'replied' }> {
+    return this.serialize(async () => {
+      const table = this.opened().table(EXPECTATIONS_TABLE)
+      const row = table.get(requestId)
+      if (row === undefined) return { outcome: 'not-found' as const }
+      if (row.cancelledAt != null) return { outcome: 'already-cancelled' as const }
+      if (row.explicitReplyMsgId != null) return { outcome: 'replied' as const }
+      const next: ExpectationRecord = {
+        ...row,
+        cancelledAt: at,
+        linkHistory: [...row.linkHistory, 'cancelled@' + at],
+        revision: (row.revision ?? 0) + 1,
+      }
+      await table.put(requestId, next)
+      return { outcome: 'cancelled' as const }
+    })
+  }
 }
 
 /** Re-exported so callers can name a status without importing the schema. */

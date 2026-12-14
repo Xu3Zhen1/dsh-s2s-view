@@ -1687,6 +1687,7 @@ if (clamps.length === 0) {
       parameters: {
         request_id: { type: 'string', description: 'Optional: one request id from a send receipt.' },
         session_id: { type: 'string', description: 'Optional: only expectations addressed to this session.' },
+        cancel: { type: 'boolean', description: 'With request_id: cancel that expectation (the requester stops waiting). Needed to resolve an `ambiguous` inference — inference refuses to guess between several open requests, so one stale probe otherwise blocks later inference for that pair. A `replied` expectation is refused: cancelling would erase a confirmed answer.' },
       },
       output: OUTPUT,
       execute: async function(args) {
@@ -1697,6 +1698,23 @@ if (clamps.length === 0) {
         }
         if (typeof (expectLedger as { queryExpectations?: unknown }).queryExpectations !== 'function') {
           return { text: 's2s_expectations: this ledger carries no expectation store (no queryExpectations), so the feature is UNAVAILABLE here. This is NOT "no expectations recorded". (as of ' + asOf + ')' }
+        }
+        if (args.cancel === true) {
+          if (args.request_id === undefined) {
+            return { text: 's2s_expectations: `cancel` needs a request_id — cancelling is never implicit.' }
+          }
+          if (typeof (expectLedger as { cancelExpectation?: unknown }).cancelExpectation !== 'function') {
+            return { text: 's2s_expectations: this ledger cannot cancel (no cancelExpectation). Nothing was cancelled.' }
+          }
+          const outcome = await expectLedger.cancelExpectation(args.request_id, Date.now())
+          const explanation = outcome.outcome === 'cancelled'
+            ? 'cancelled — the requester no longer waits, and the row is out of inference candidacy and overdue accounting.'
+            : outcome.outcome === 'already-cancelled'
+              ? 'already cancelled — nothing changed.'
+              : outcome.outcome === 'replied'
+                ? 'REFUSED: this expectation already carries an explicit reply; cancelling would erase a confirmed answer.'
+                : 'not found: no expectation with that requestId.'
+          return { text: 's2s_expectations: ' + args.request_id + ' → ' + outcome.outcome + '. ' + explanation + '\n(as of ' + asOf + ')' }
         }
         const rows = await expectLedger.queryExpectations({
           ...(args.request_id === undefined ? {} : { requestId: args.request_id }),
