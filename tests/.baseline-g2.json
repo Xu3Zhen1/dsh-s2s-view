@@ -22,7 +22,7 @@
     "tests/discovery.spec.ts": 4,
     "tests/discovery.title-formats.spec.ts": 11,
     "tests/discovery.zstd.spec.ts": 6,
-    "tests/expectations-timer.spec.ts": 18,
+    "tests/expectations-timer.spec.ts": 20,
     "tests/expectations.spec.ts": 19,
     "tests/history-events.spec.ts": 8,
     "tests/history.spec.ts": 6,
@@ -67,5 +67,5 @@
     "tests/window-limits.spec.ts": 5,
     "tests/zombie.spec.ts": 10
   },
-  "total": 717
+  "total": 719
 }

@@ -104,6 +104,21 @@ async function seed(
   return landedAt
 }
 
+/**
+ * A fresh context plus a fresh service instance that shares **only the durable
+ * store**. cordis services are named, so a second instance cannot live on the
+ * same context; a new context is the honest model of the post-restart world:
+ * no timer memory, same tables.
+ */
+function restartWith(ledger: S2sLedger, broker?: unknown) {
+  const ctx = new Context()
+  ctx.logger.warn = vi.fn() as never
+  ctx.provide('s2sLedger', ledger as never)
+  if (broker !== undefined) ctx.provide('s2sBroker', broker as never)
+  const service = new S2sExpectationsService(ctx, { timerIntervalMs: 0 })
+  return { ctx, service }
+}
+
 function expectation(overrides: Partial<ExpectationRecord> = {}): ExpectationRecord {
   return {
     requestId: 'req-1',
@@ -321,5 +336,68 @@ describe('overdue sweep and notification task (real ledger)', () => {
     const result = await service.tick(T0)
     expect(result.ran).toBe(false)
     expect(result.reason).toMatch(/ledger-not-open/)
+  })
+
+  it('a fresh instance (restart) does not re-send a delivered notice', async () => {
+    // Models a restart at the level this code owns: a NEW context and service
+    // instance (no in-memory timer state) reading the SAME durable task table.
+    // The notice must not be sent twice, which is what "正常重启不重发" means.
+    const { ctx, ledger } = await openLedger('restart')
+    const landedAt = await seed(ctx, ledger)
+    let sends = 0
+    ctx.provide('s2sBroker', { deliver: function() { sends += 1; return { state: 'idle' } } } as never)
+    const first = new S2sExpectationsService(ctx, { timerIntervalMs: 0 })
+    await first.tick(landedAt + DEADLINE + 1)
+    expect(sends).toBe(1)
+
+    const { ctx: ctx2, service: restarted } = restartWith(ledger)
+    expect(restarted.status().ticks).toBe(0)
+    const after = await restarted.tick(landedAt + DEADLINE + 60_000)
+    expect(after.delivered).toBe(0)
+    expect(sends).toBe(1)
+    expect(after.alreadyOverdue).toBe(1)
+    await ctx2.fiber.dispose()
+  })
+
+  it('a crash between the send and the mark repeats once, and is never silently dropped', async () => {
+    // The declared duplicate window (§3.7.1), made deterministic: the hand-over
+    // happens, then the process "dies" before the delivered marker. On recovery the
+    // task is still pending, so it is sent again — one extra notice, zero losses.
+    const { ctx, ledger } = await openLedger('crash-window')
+    const landedAt = await seed(ctx, ledger)
+    const sent: string[] = []
+    let calls = 0
+    ctx.provide('s2sBroker', {
+      deliver: function(_sessionId: string, input: { msgId: string }) {
+        calls += 1
+        sent.push(input.msgId)
+        // First attempt: the hand-over succeeded and then the process died.
+        if (calls === 1) throw new Error('simulated crash after the hand-over, before the mark')
+        return { state: 'idle' }
+      },
+    } as never)
+
+    const dying = new S2sExpectationsService(ctx, { timerIntervalMs: 0 })
+    const firstPass = await dying.tick(landedAt + DEADLINE + 1)
+    expect(sent).toHaveLength(1)
+    expect(firstPass.failed).toBe(1)
+    let task = (await ledger.queryNotifications({ requestId: 'req-1' }))[0]!
+    expect(task.state).toBe('pending')
+    expect(task.attempts).toBe(1)
+
+    // Recovery: a new instance with a working broker re-reads the pending task.
+    const { ctx: ctx2, service: recovered } = restartWith(ledger, {
+      deliver: function(_sessionId: string, input: { msgId: string }) { sent.push(input.msgId); return { state: 'idle' } },
+    })
+    const secondPass = await recovered.tick(landedAt + DEADLINE + 2)
+    await ctx2.fiber.dispose()
+    expect(secondPass.delivered).toBe(1)
+    expect(sent).toHaveLength(2)
+    expect(sent[0]).toBe(sent[1])
+    task = (await ledger.queryNotifications({ requestId: 'req-1' }))[0]!
+    expect(task.state).toBe('delivered')
+    expect(task.attempts).toBe(2)
+    // Exactly one task row: the repeat came from re-sending, never from a second task.
+    expect(await ledger.queryNotifications({ requestId: 'req-1' })).toHaveLength(1)
   })
 })
