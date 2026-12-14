@@ -20,6 +20,7 @@ import { S2sError, type S2sErrorCode } from './error.ts'
 import type { S2sArchiveFilterState, S2sTargetClass } from './discovery.ts'
 import type { S2sLatestOfResult } from './discovery.ts'
 import { readHistory } from './history.ts'
+import { describeSessionActivity, type SessionQueryLike } from './activity.ts'
 import { projectionStatus } from './projection-read.ts'
 import { findSuccessor, normalizeSessionId } from './continuation.ts'
 import { ledgerDiagnostics, readClampedNextAttempts, readDrainRefusalOutcomes, readSelfCheckSkipped, recordFirstS2sToolCall, recordProbe, recordSelfCheckSkipped, recordSelfRefusalCancelFailure } from './ledger-diagnostics.ts'
@@ -1125,6 +1126,25 @@ if (clamps.length === 0) {
               : 'preset=' + (r.preset.substituted ? 'SUBSTITUTED' : 'as-recorded') + ' [' + r.preset.detail + ']'
             lines.push('  ' + r.sessionId + '  at=' + when + '  ' + preset)
           }
+        }
+
+        // ★ C1 activity observation (2026-12-14). Only when the caller named a
+        // session: this reads that session's log through `sessionQuery.readSession()`
+        // (I3 — replay validating, does not activate the session) and answers one
+        // question, "did it finish a turn after our latest landed message?".
+        //
+        // It is NOT a consumption verdict and NOT a reply verdict: a target busy
+        // with another task can finish that task after receiving ours without ever
+        // processing it (plan §3.2.1). Consumption is therefore printed as
+        // `unknown` rather than filled with a plausible-looking value.
+        if (args.session_id !== undefined) {
+          const sessionQuery = deps.ctx.get('sessionQuery') as SessionQueryLike | undefined
+          const activityLines = await describeSessionActivity({
+            ledger: deps.ledger,
+            query: sessionQuery,
+            sessionId: args.session_id,
+          })
+          for (const line of activityLines) lines.push(line)
         }
 
         // ★★ RENAMED `queue` → `mailbox` (2026-11-29). The old name read as

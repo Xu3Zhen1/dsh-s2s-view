@@ -1,6 +1,7 @@
 {
   "_comment": "G2 regression baseline: per spec file, the number of test cases. Only ever add. Regenerate with: node scripts/verify-regression-gate.mjs --write-baseline",
   "files": {
+    "tests/activity.spec.ts": 9,
     "tests/broker.spec.ts": 11,
     "tests/budget.spec.ts": 13,
     "tests/client.dock.spec.ts": 6,
@@ -64,5 +65,5 @@
     "tests/window-limits.spec.ts": 5,
     "tests/zombie.spec.ts": 10
   },
-  "total": 671
+  "total": 680
 }
