@@ -15,7 +15,7 @@ async function harness() {
 }
 
 describe('s2s composition', () => {
-  it('mounts broker + discovery and registers the 10 tools', async () => {
+  it('mounts broker + discovery and registers the 11 tools', async () => {
     const { ctx, registered } = await harness()
     expect(ctx.get('s2sBroker')).toBeDefined()
     expect(ctx.get('s2sDiscovery')).toBeDefined()

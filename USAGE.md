@@ -41,10 +41,12 @@
 | `budget` | `maxHops` | 6 | hop 上限,超过拒绝 |
 | | `ratePerMinute` | 10 | 每 (from,to) 对每分钟上限 |
 | `schedule` | `timerIntervalMs` | 1000 | 会话内定时注入轮询周期(0=禁用) |
+| `expectations` | `deadlineMs` | 600000 | 请求的应答期限,**从请求真正 landed 的时刻算**;过期转 `overdue` |
+| | `timerIntervalMs` | 30000 | 超时巡检周期(0=禁用定时器,只能手工触发);短于期限,所以逾期最多迟一个周期 |
 
 缺席的块不挂载(按需加载);`lifecycle`/`budget` 未配置时对应功能关闭。
 
-## 3. 模型工具(10 个)
+## 3. 模型工具(11 个)
 
 按「先看清现场 → 再动手 → 再核对结果」排。工具的 `description` 以 `src/tools.ts` / `src/digest.ts` 为准,下表是它的中文转写 + 使用时机。
 
@@ -54,12 +56,13 @@
 | `s2s_peers` | 列**当前项目**内在线的对端会话(标题+状态);默认本项目,`all=true` 列所有项目 | 要发消息/唤醒前,先拿准确的**标题**当地址 |
 | `s2s_sessions` | 列**当前项目**内的已知会话(标题+短 id+三态 live-idle/live-busy/dormant);默认本项目,`all=true` 列所有项目 | 需要找 **dormant** 会话(peers 只列 live)或按 `query` 过滤时 |
 | `s2s_latest` | 在一条 **lineage** 里取**最新**的那个会话:按 name(标题)或 `session_id` 锚定任一成员,宿主追溯其 lineage 并返回最近创建的合格成员;缺 `createdAt` 的成员报为 unrankable,永不被选中。只读,只寻址不发送 | **交接之后**:要把消息发给继任者,而不是被它取代的那个会话 |
-| `s2s_message` | 按 **name(标题,现读)** 或 `session_id` 发消息(带预算检查);live 会话立即投递,dormant 会话入队,`autoResume=allow` 时同时拉起 | 常规投递。**投递回执 ≠ 已送达**,见下面的 `reconcile` |
+| `s2s_message` | 按 **name(标题,现读)** 或 `session_id` 发消息(带预算检查);live 会话立即投递,dormant 会话入队,`autoResume=allow` 时同时拉起。**`expect_reply: true`** 为这条消息开一个请求(回执带 `requestId`);**`reply_to_request_id`** 把这条消息显式挂成某个请求的回信 | 常规投递。**投递回执 ≠ 已送达**,见下面的 `reconcile`;要等答复见 §7 |
 | `s2s_resume` | 用 **name(标题)** 点名(主寻址)或 `session_id` 显式唤醒 dormant:入信箱;`autoResume=allow` 则 `AgentRegistry.resume` 拉起并把队列交给它 | 明确要让一个静止会话醒过来并处理堆积消息时 |
-| `s2s_status` | **自检**:ledger 后端与是否打开、各会话队列深度、上次 resume 的 preset 结果、history 是否持久。数值是**取样快照**,会漂 | 投递/唤醒行为反常时先跑它——用来区分**真降级**与**静默降级** |
+| `s2s_status` | **自检**:ledger 后端与是否打开、各会话队列深度、上次 resume 的 preset 结果、history 是否持久;`session_id` 给出时还报该会话的 `delivery:`/`activity:`/`consumption:` 三行,以及全局的 `expectations:`/`sweep:` 两行(超时巡检状态与交付保证)。数值是**取样快照**,会漂 | 投递/唤醒行为反常时先跑它——用来区分**真降级**与**静默降级** |
 | `s2s_reconcile` | 按 `msgId` 是否真出现在目标**会话日志**里,把已登记投递从 `inboxed` 推进到 `landed`——这就是把「写进信箱」变成「已送达」的判定步骤。可重复调用:进度单调、终态行不复活 | 想知道消息**到底进没进**对方日志时(`s2s_message` 的"queued"只是入队) |
 | `s2s_history` | **多源合并**的最近消息:ledger 打开时以 ledger 为权威,目标**会话日志**作为「无存储后端也能跨重启」的兜底,进程内 memory 也参与。每行标 `source`,某源查空会**显式说明**而不是看起来像"没有消息" | 要读消息内容/复盘往来时;也用于 ledger 未登记(untracked)的投递——那些 `reconcile` 看不到 |
 | `s2s_schedule` | 会话内定时注入:`list` 列任务 / `create`(`every_seconds` 周期或 `at_iso` 单次)/ `cancel(job_id)` 取消 | 要给**自己或别的会话**安排一个稍后触发的动作 |
+| `s2s_expectations` | 列**请求/回信**台账:每条的 `requestId`、对端、状态、回信观测(是否有候选/是否明确关联)、逾期时刻、通知任务。`cancel: true` + `request_id` 可撤销一个等待 | 发过 `expect_reply` 后想知道**有没有回、回没到、超没超时**时;不用去看对方会话(见 §7) |
 
 ## 4. 唤醒静止会话流程(name 为主寻址)
 
@@ -73,9 +76,9 @@
 
 ## 5. 验证
 
-- 单元/集成:插件内 `pnpm run typecheck`(0 错)+ `pnpm run test`(616 passed / 56 files)。
+- 单元/集成:插件内 `pnpm run typecheck`(0 错)+ `pnpm run test:gate`(**719 passed / 65 files**,逐文件基线在 `tests/.baseline-g2.json`)。
 - profile 载入:`dump-config` 应见 `dsh-s2s` 行且**无** `entry "dsh-s2s" not found`。
-- 全链路:重启 profile 后,在任一会话的工具列表应出现 `s2s_*` **10 项**。
+- 全链路:重启 profile 后,在任一会话的工具列表应出现 `s2s_*` **11 项**(`src/tools.ts` 注册 10 个 + `src/digest.ts` 的 `s2s_digest`)。
 - 浏览器半边:profile 根要有 `s2s-history-host.mjs` 那一行挂载(见 §1)。缺它时模型工具照常可用,但面板取不到消息——**面板不实时,先查这一行在不在**。
 
 ## 6. 只读会话历史面板(浏览器)
@@ -88,7 +91,60 @@ DSH Web 的两个入口渲染同一个面板:**侧栏底部的入口**(`sidebar.
 - **只读**:面板只读会话历史,**不唤醒**会话(`sessionQuery.readSession()` 回放校验但不让会话变 live),也不改写任何日志。
 - **容量**:单次请求最多读 `MAX_SESSIONS_PER_REQUEST = 8` 个会话,每会话取最后 `MESSAGES_PER_SESSION = 60` 条(`src/host/index.js`);渲染上限是**全局** `FEED_RENDER_LIMIT = 400` 条(`src/client/index.js`)。超出部分需人工翻页。
 
-## 7. 限制
+## 7. 请求/回信与超时(expectations)
+
+目标是让**发送方不翻对方会话**也能回答:送到了吗?动了吗?回了吗?超时了吗?
+
+### 7.1 用法
+
+```text
+# A 侧:发一条请求
+s2s_message(name="对端", text="…", expect_reply=true)
+  → 回执给出 requestId=req-…,正文末尾会附带 [s2s-request] 附注(含 requestId 与 from-session)
+
+# B 侧(收到附注后):显式回信
+s2s_message(session_id="session-<A 的真实会话 id>", text="…", reply_to_request_id="req-…")
+
+# A 侧:查看
+s2s_expectations(request_id="req-…")        # 单条
+s2s_expectations(session_id="session-<B>")  # 按对端列
+s2s_expectations(request_id="req-…", cancel=true)   # 不再等这条
+```
+
+### 7.2 五种读数互不冒充(投递 / 活动 / 消费 / 回信 / 等待)
+
+| 读数 | 位置 | 含义 |
+|---|---|---|
+| `delivery` | `s2s_status(session_id=…)` | 消息**真的进了对方日志**(`landed`);`inboxed` 不算 |
+| `activity` | 同上 | 对方在落地之后**跑完过一轮**(`acted`);**不是消费证据** |
+| `consumption` | 同上 | **恒为 `unknown(consumption-unobservable)`** —— 本机没有可靠消费证据,禁止用 `activity` 冒充 |
+| `reply` | `s2s_expectations` | `none` / `inferred`(候选) / `explicit(awaiting-landing)` / `explicit` / `explicit(late)` / `unknown` |
+| `status` | `s2s_expectations` | `pending` / `replied` / `overdue` / `cancelled` |
+
+### 7.3 五条硬规则
+
+1. **关闭等待 = 显式关联 AND 回信已在请求方日志 `landed`**。关联了但没到(`queued`/`dead_letter`)仍然是 `pending`。
+2. **推断回信只用于观测**:`inferred` 会渲染成候选,但**不关闭等待,也不阻止超时** —— 否则一条无关回信就能让真没回的请求逃过超时。
+3. **只有显式关联才算答复**:多个未关联请求同时开着时,系统报 `ambiguous` 并**拒绝猜**;此时用 `cancel` 撤掉死掉的那条,不要靠猜。
+4. **逾期从请求真正 `landed` 的时刻算**,从创建时刻算会把投递耗时算成对方的错。**未被确认落地就永不判逾期**。
+5. **迟到回信不抹掉逾期事实**:`overdue` 之后收到显式回信 → `replied`,同时**保留** `overdueAt`。
+
+### 7.4 超时通知
+
+定时器每 `expectations.timerIntervalMs`(默认 30s)巡检一次:到期的请求转 `overdue`,并向**请求方**投递一条
+`[s2s-expect] requestId=… OVERDUE …`(正文说明"无需处理",且迟到回信仍会关闭它)。
+
+- **交付保证:at-least-once**。通知任务**先落盘 `pending` → 再发 → 再标 `delivered`**,所以最坏情况是**重复一次**,不会静默丢失。
+- 重复窗口 = 发送到标记之间;`notification` 行的 `attempts > 1` 就是重复的痕迹。**不承诺恰好一次**(通道没有幂等)。
+- 通知的 `msgId = notif-<requestId>`,可按 `s2s_history` 对上账。
+- 手工核对:`s2s_status` 的 `expectations:`(已投递/待发数 + 保证声明)与 `sweep:`(`armed`/间隔/`ticks`/上次结果)。
+
+### 7.5 边界(不做)
+
+- **不抓会话正文、不抓思维过程、不抓工具原始输出**。
+- **不自动回传**:已实测裁定「一个回答无法唯一归属到一条请求」——含入站消息的回合里 23.8% 消费了 ≥2 条请求,仅 2.0% 是"一入一出",所以 A 侧只能看到"有没有可信地收到一个回信",**不会被自动转发对方的回答**。
+
+## 8. 限制
 
 - **同宿主/单进程**拓扑;跨进程/跨机 DSH 请用上游 @dpskh/a2a;非 DSH 标准 A2A agent 需网关类插件。
 - 与非 s2s 的 mesh(`a2a_*`)勿同挂:双 hub/双工具族/重复 presence。
