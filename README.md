@@ -34,7 +34,8 @@
 - **进程内投递**:`S2sBroker.deliver(sessionId, {from,text})` → `ctx.agents.get(...)` → `agent.followup`(空闲)/`inject`(忙碌)。零网络、零序列化。
 - **name 主寻址**:`s2s_resume(name: "开发", ...)` / `s2s_message(name: "产品", ...)`;标题取自**标题缓存**(0.1.7+ 读宿主的零 I/O 投影缓存,其余宿主读本地缓存),因此**改名在下一个标题检查点后生效**,而非同一瞬间;同名→`ambiguous`(用 `session_id` 消歧),查无→`not-found`+候选。
 - **拉起静止会话**:入信箱 → `autoResume=allow` 时 `AgentRegistry.resume` 拉起 → 投递;拉起的会话保留 live-idle(不自动归眠)。
-- **12 个模型工具**:`s2s_digest`(列已知会话的停止点:标题、短 id、最后活动时间、最后事件类型、回合是否仍开着;只给元数据不给正文)/ `s2s_peers`(本项目 live)/ `s2s_sessions`(本项目 标题+三态;`all=true` 全量)/ `s2s_latest`(在一条 lineage 里取最新的那个会话;交接后按名投递到继任者而不是被替代者)/ `s2s_message`(发/唤醒;`priority` 只排**信箱**的交接顺序,不进 live 目标的 inbox)/ `s2s_resume`(显式唤醒)/ `s2s_status`(自检:ledger 后端与是否打开、各会话队列深度、上次 resume 的 preset 结果、history 是否持久;用于区分**真降级**与**静默降级**)/ `s2s_reconcile`(按 `msgId` 是否出现在目标会话日志里,把已登记投递从 `inboxed` 推进到 `landed`;可重复调用、进度单调)/ `s2s_history`(多源合并的最近消息:ledger 权威、目标会话日志兜底、进程内 memory 参与,每行标 source)/ `s2s_schedule`(会话内定时注入)/ `s2s_expectations`(请求/回信台账:每条的 `requestId`、状态、回信观测、逾期时刻;`cancel` 撤掉一个等待)/ `s2s_inbox`(看/撤**还排在信箱里**的消息:`list` 按 `high`→`normal`→`low` 的交接顺序列,`withdraw` 撤一条仍未交出的;已交到宿主 inbox 的报 `S2S_NOT_RETRACTABLE`,不给假成功)。
+- **13 个模型工具**:`s2s_digest`(列已知会话的停止点:标题、短 id、最后活动时间、最后事件类型、回合是否仍开着;只给元数据不给正文)/ `s2s_peers`(本项目 live)/ `s2s_sessions`(本项目 标题+三态;`all=true` 全量)/ `s2s_latest`(在一条 lineage 里取最新的那个会话;交接后按名投递到继任者而不是被替代者)/ `s2s_message`(发/唤醒;`priority` 只排**信箱**的交接顺序,不进 live 目标的 inbox)/ `s2s_resume`(显式唤醒)/ `s2s_status`(自检:ledger 后端与是否打开、各会话队列深度、上次 resume 的 preset 结果、history 是否持久;用于区分**真降级**与**静默降级**)/ `s2s_reconcile`(按 `msgId` 是否出现在目标会话日志里,把已登记投递从 `inboxed` 推进到 `landed`;可重复调用、进度单调)/ `s2s_history`(多源合并的最近消息:ledger 权威、目标会话日志兜底、进程内 memory 参与,每行标 source)/ `s2s_schedule`(会话内定时注入)/ `s2s_expectations`(请求/回信台账:每条的 `requestId`、状态、回信观测、逾期时刻;`cancel` 撤掉一个等待)/ `s2s_inbox`(看/撤**还排在信箱里**的消息:`list` 按 `high`→`normal`→`low` 的交接顺序列,`withdraw` 撤一条仍未交出的;已交到宿主 inbox 的报 `S2S_NOT_RETRACTABLE`,不给假成功)/ `s2s_board`(**共享黑板**:`post`/`list`/`read`/`close`,带 `request_id` 时即**回传闭环**,见下)。
+- **共享黑板 + 回传闭环**:黑板是双方都能读的持久文件(`~/.dsh/s2s/board.json`),数据模型沿用 `dsh-call-session`;保留话题前缀 `telemetry:`/`call:`/`sys:` 写入即拒。**回传闭环**走黑板而不是猜消息:回信方在 `post` 里自己点名 `request_id` ⇒ 请求方的 expectation 关闭(`reply: board`)。这是被 C4 实测逼出来的唯一可行形态——助手消息无法唯一归属(688 个含入站回合里仅 2% 是一入一出),而黑板条目由回信方点名、双方可读,不需要推断,也不需要"落进我日志"这一步。
 - **只读会话历史面板**:DSH Web 侧栏入口 + 可并存的浮层;消息页由 host 半边的 `/api/s2s-history/events` 推送变化(SSE),面板据此刷新,不靠轮询;点一条会话即跳转。仅读,不改写任何会话。
 - **持久信箱**:`~/.dsh/s2s/mailboxes/<sessionId>/*.json`,原子写、时序命名、损坏自愈。
 - **按需加载**:`lifecycle`/`budget` 配置块缺席即不挂载;broker/discovery/tools 恒挂(核心)。
@@ -99,7 +100,7 @@
 - 面板仍需人工翻页:单次请求读 8 个会话、每会话取最后 60 条(`MAX_SESSIONS_PER_REQUEST` / `MESSAGES_PER_SESSION`),渲染上限是**全局** 400 条(`FEED_RENDER_LIMIT`)。
 - 与外部标准 A2A agent 互通(需独立网关,本包不做)。
 
-## 与 dsh-call-session 的关系(合并计划,未实施)
+## 与 dsh-call-session 的关系(黑板已合并,其余仍不并)
 
 同一个宿主里装了另一个跨会话插件 `dsh-call-session`(registry 包,`0.1.8`)。两者**不是替代关系**,重叠只有一处,分工明确:
 
@@ -107,35 +108,46 @@
 |---|---|---|
 | 发消息 + 送达确认 | **本包** `s2s_message` / `s2s_reconcile` | 上游 `session_call` 用的是同一种 steer/followup 投递,但**不进账本** ⇒ 两条路径只有一条可确认。合并后只保留本包这条。 |
 | 唤醒 dormant(保 preset) | **本包** `s2s_resume` | 上游 `session_call` 在目标空闲时也会唤醒,但**不复现 preset**。 |
-| 大产物搬运(黑板) | **上游**,计划收进本包 | 本包 `s2s_message` 的正文**必然进对方上下文**,6 KB 产物会污染;本包也没有"按需拉取"语义。 |
+| 大产物搬运(黑板) | **本包**(`src/board.ts` + `s2s_board`) | 原先靠上游:本包 `s2s_message` 的正文**必然进对方上下文**,6 KB 产物会污染,也没有"按需拉取"语义。现已移植:同一数据模型与保留话题前缀,`post`/`list`/`read`/`close`,并接上回传闭环。 |
 | 创建同级 root 会话 | 上游 `session_create` | **不并**。本仓定位是"唤醒已存在的会话",造会话涉及 preset 组合,与既有 G8 面冲突。 |
 
 - **方案与判据**:`docs/merge-call-session-and-dsh-0.3.0-plan.md`(含升级兼容与合并两部分、验收表、弃用顺序)。
-- **上游**:`https://github.com/popu2do/dsh-call-session`,**MIT**,`Copyright (c) 2026 dsh-call-session Contributors`。**默认清洁室实现**:只借鉴行为契约(字段语义、容量/过期、`list` 只回标题不回正文),**不复制代码**;若将来确需复制,必须在文件头保留 MIT 全文与该版权行,并在上述文档里登记借用清单。
-- **注释义务**:吸收黑板后,`src/board.ts` 文件头须写明上游 URL、MIT 版权行、"行为契约参考、未复制代码",以及与上游的三处差异(归档不删、`list` 不回正文、过期由既有 sweep 推进)。
+- **上游**:`https://github.com/popu2do/dsh-call-session`,**MIT**,`Copyright (c) 2026 dsh-call-session Contributors`。**清洁室实现**:只借鉴行为契约(数据模型、保留话题前缀、容量、`list` 只回首行摘要不回正文),**未复制代码**;文件头登记了上游与差异。
+- **与上游的四处差异(已实现)**:①`close` 只归档不删;②`list` 不回正文全文;③**满额拒绝新写**而不是静默淘汰最旧;④无 TTL/过期时钟、无防抖、无 web/host-gateway/client 半边。
 
-## 升级兼容(DSH 0.3.0-rc.1)
+## 升级兼容(DSH 0.3.0-rc.1 / rc.2)
 
-本包当前在 `0.3.0-rc.1` 上被**版本要求拒绝**(`plugin_manager` 报 `incompatible-version`),一行未加载。原因不是宿主改名,而是本包 `peerDependencies` 只到 `^0.2.0-rc.1`,以及两处投影读接口在 `v0.2.3-alpha.4` 已被**移除**:
+**现在同时支持 `0.3.0-rc.1` 与 `0.3.0-rc.2`,且已实机验证。** 历史上本包曾被 `0.3.0-rc.1` 以 `plugin_manager` 的 `incompatible-version` 拒绝(一行未加载),原因不是宿主改名,而是当时 `peerDependencies` 只到 `^0.2.0-rc.1`;`peerDependencies` 现为 `^0.1.0-rc.6 || ^0.2.0-rc.1 || ^0.3.0-rc.1`。
+
+**逐包比对(rc.1 → rc.2)**:`dsh-agent` / `dsh-llm` / `dsh-session` / `dsh-storage-domain` 只差 `package.json` 与 README;`dsh-tools` 差一条注释;`dsh-session-projection` 差两条注释(`lib/index.js` 无代码差异);`dsh-agent-loop` 只改了被废弃的 `agents` 配置项。所以"兼容 rc.1"不是推断,是这两个版本共用同一套接口。
+
+**两个边界,写清楚免得被误读**:
+
+- **不含 `0.4.0-rc.1`**。要支持它得加 `|| ^0.4.0-rc.*`,而那是未经 G7/G8 验证的加载路径。
+- **区间会顺带放过 `0.3.0-rc.4`**(npm `next` 就是它),区间本身表达不了"只接受测过的版本" —— **升到 rc.4 必须重跑端到端**。
+
+**两个已知缺口(不是缺陷,是覆盖缺口)**:①`devDependencies` 仍钉 `0.1.0-rc.6`,即 `pnpm run typecheck` 编译的是**比 peer 区间更旧的面**,0.3 里被移除的接口对 G1 不可见;②`agent.followup` / `inject` / `status` / `inbox` 实际来自 `dsh-agent-loop` 的 `ReactLoopAgent`,不在 `dsh-agent` 的 `Agent` 上(rc.1/rc.2 一致,但属未声明依赖)。
+
+历史背景:两处投影读接口在 `v0.2.3-alpha.4` 已被**移除**,本包用 `typeof` 守卫适配:
 
 - `sessionProjectionCache.cachedSnapshot(header, keys)` → `sessionProjections.getProjectionsFromCache(header, keys)`
 - `sessionProjectionCache.cachedPredecessorTitle(header)` → 无替代(同批移除)
 
-两处都有 `typeof` 守卫,所以**不会崩、只会静默降级**(标题快路径退回逐会话读日志;`s2s_digest` 排序退回 `createdAt`)。迁移设计与判据见 `docs/merge-call-session-and-dsh-0.3.0-plan.md` §1;其中"把降级变成 `s2s_status` 可读计数"是必做项,不是可选项。
+两处都有 `typeof` 守卫,所以**不会崩、只会静默降级**(标题快路径退回逐会话读日志;`s2s_digest` 排序退回 `createdAt`),降级已变成 `s2s_status` 可读计数。设计与判据见 `docs/merge-call-session-and-dsh-0.3.0-plan.md` §1。
 
 ## 开发
 
 ```sh
 pnpm install
 pnpm run typecheck     # G1 · 0 错
-pnpm run test          # 跑一遍,看输出(728 passed / 66 files)
+pnpm run test          # 跑一遍,看输出(749 passed / 68 files)
 pnpm run test:gate     # G2 · 同上跑一遍,但按"每个 spec 文件的用例数不得低于基线"判定
 pnpm run build         # G3 · 三份产物,见下
 ```
 
 | 产物 | 来源 | 大小 / SHA256 前 16 位 | 机制 |
 |---|---|---|---|
-| `lib/index.js` | `src/*.ts` | 264,383 B ／ `DB70C26B54003D1F` | tsdown(**剥** `//` 注释) |
+| `lib/index.js` | `src/*.ts` | 375,197 B ／ `030F33B8…` | tsdown(**剥** `//` 注释) |
 | `lib/client.js` | `src/client/index.js` | 102,849 B ／ `03A15D753BE88496` | 字符串拼接(**不剥**) |
 | `lib/s2s-history-host.mjs` | `src/host/index.js` | 16,784 B ／ `9CE328479EFB8A53` | 逐字节复制(**不剥**) |
 
@@ -147,4 +159,3 @@ pnpm run build         # G3 · 三份产物,见下
 ## License
 
 MIT。
-
