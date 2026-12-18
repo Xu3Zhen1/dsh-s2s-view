@@ -14,7 +14,7 @@
  *   3. an inferred candidate still does NOT close anything (the regression guard).
  */
 import { describe, expect, it } from 'vitest'
-import { computeExpectationStatus, EXPECTATION_DEADLINE_MS, type ExpectationRecord } from '../src/expectations.ts'
+import { computeExpectationStatus, EXPECTATION_DEADLINE_MS, overdueDecision, type ExpectationRecord } from '../src/expectations.ts'
 
 function record(overrides: Partial<ExpectationRecord> = {}): ExpectationRecord {
   return {
@@ -85,5 +85,31 @@ describe('reply-return loop via the board', () => {
     })
     expect(view.status).toBe('cancelled')
     expect(view.closing).toBe(false)
+  })
+
+  /**
+   * The sweep judge must agree with the read path.
+   *
+   * Measured 2026-12-18: a request was answered on the board at 15:23 and still
+   * produced an OVERDUE notice at 15:33, because `overdueDecision` only knew about
+   * `explicitReplyMsgId`. The read view said `replied`; the timer said `overdue`.
+   * Both cases below are needed: the first pins the fix, the second proves the
+   * judge still fires when it should, so the fix cannot be "never due".
+   */
+  it('does not go overdue when the board answered the request', () => {
+    const decision = overdueDecision(
+      record({ boardReplyPostId: 'post-1', boardReplyAt: 2000 }),
+      { now: 1000 + EXPECTATION_DEADLINE_MS + 60_000, deadlineMs: EXPECTATION_DEADLINE_MS, requestLanded: true, explicitReplyLanded: undefined },
+    )
+    expect(decision.due).toBe(false)
+    expect(decision.reason).toContain('board reply recorded')
+  })
+
+  it('still goes overdue when nothing answered it (negative control)', () => {
+    const decision = overdueDecision(
+      record(),
+      { now: 1000 + EXPECTATION_DEADLINE_MS + 60_000, deadlineMs: EXPECTATION_DEADLINE_MS, requestLanded: true, explicitReplyLanded: undefined },
+    )
+    expect(decision.due).toBe(true)
   })
 })

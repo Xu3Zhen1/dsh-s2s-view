@@ -140,14 +140,14 @@
 ```sh
 pnpm install
 pnpm run typecheck     # G1 · 0 错
-pnpm run test          # 跑一遍,看输出(749 passed / 68 files)
+pnpm run test          # 跑一遍,看输出(751 passed / 68 files)
 pnpm run test:gate     # G2 · 同上跑一遍,但按"每个 spec 文件的用例数不得低于基线"判定
 pnpm run build         # G3 · 三份产物,见下
 ```
 
 | 产物 | 来源 | 大小 / SHA256 前 16 位 | 机制 |
 |---|---|---|---|
-| `lib/index.js` | `src/*.ts` | 375,197 B ／ `030F33B8…` | tsdown(**剥** `//` 注释) |
+| `lib/index.js` | `src/*.ts` | 375,317 B ／ `10756F17…` | tsdown(**剥** `//` 注释) |
 | `lib/client.js` | `src/client/index.js` | 102,849 B ／ `03A15D753BE88496` | 字符串拼接(**不剥**) |
 | `lib/s2s-history-host.mjs` | `src/host/index.js` | 16,784 B ／ `9CE328479EFB8A53` | 逐字节复制(**不剥**) |
 

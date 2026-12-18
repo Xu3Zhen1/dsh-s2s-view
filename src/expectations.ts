@@ -371,9 +371,21 @@ export function overdueDecision(record: ExpectationRecord, input: {
   /** `undefined` means "could not read" — treated as not landed (never as landed). */
   readonly explicitReplyLanded: boolean | undefined
 }): OverdueDecision {
-  if (record.cancelledAt != null) return { due: false, reason: 'cancelled' }
-  if (record.overdueAt != null) return { due: false, reason: 'already-overdue' }
-  if (record.explicitReplyMsgId != null && input.explicitReplyLanded === true) {
+    if (record.cancelledAt != null) return { due: false, reason: 'cancelled' }
+    if (record.overdueAt != null) return { due: false, reason: 'already-overdue' }
+    // ★ A board answer closes the wait exactly like a landed explicit reply.
+    //
+    // This branch is here because it was MISSING: the read path
+    // (`computeExpectationStatus`) was taught about `boardReplyPostId`, but the
+    // sweep judge was not, so a request that had been answered on the board still
+    // went overdue and sent a notice claiming "no explicitly linked reply landed".
+    // Measured 2026-12-18: the request was closed at 15:23 and the notice fired at
+    // 15:33. Fixing one and not the other is the failure mode this comment exists
+    // to prevent; whoever adds the next closing source must add it in BOTH places.
+    if (record.boardReplyPostId != null) {
+      return { due: false, reason: 'board reply recorded — the wait closed' }
+    }
+    if (record.explicitReplyMsgId != null && input.explicitReplyLanded === true) {
     return { due: false, reason: 'explicit reply landed — the wait closed' }
   }
   if (!input.requestLanded) return { due: false, reason: 'request-not-landed (the clock has not started)' }
