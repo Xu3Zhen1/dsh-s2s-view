@@ -26,7 +26,17 @@ export const EXPECTATION_STATUSES = ['pending', 'replied', 'overdue', 'cancelled
 export type ExpectationStatus = (typeof EXPECTATION_STATUSES)[number]
 
 /** How a reply was linked to its request. */
-export const LINK_SOURCES = ['explicit', 'inferred'] as const
+/**
+ * How a reply was tied to a request.
+ *
+ * `board` exists because the C4 audit killed the alternative: an assistant answer
+ * cannot be attributed to one request (688 turns, only 2% one-in-one-out), so
+ * auto-return was dropped. A board post is different — the answering session
+ * names the `requestId` itself, and the post is a durable artifact both sides can
+ * read. That is an explicit link with a shared object behind it, not a guess, so
+ * it may close the wait without any "landed in my log" step.
+ */
+export const LINK_SOURCES = ['explicit', 'inferred', 'board'] as const
 export type LinkSource = (typeof LINK_SOURCES)[number]
 
 /**
@@ -79,6 +89,21 @@ export const expectationRecordSchema = z.object({
   explicitReplyMsgId: z.string().nullish(),
   /** When the linked reply was confirmed landed in the requester's log. */
   replyLandedAt: z.number().nullish(),
+  /**
+   * The board post that answers this request, named by the answering session.
+   *
+   * Additive, like the other nullish fields: rows written before the board
+   * existed load unchanged and simply have no board link.
+   *
+   * ★ This closes the wait WITHOUT a "landed in my log" step, and that is the
+   * point: a board post is a durable artifact both sides read, addressed to the
+   * request by the side that answered it. The C4 audit is why nothing weaker is
+   * allowed to close — an assistant answer cannot be attributed to one request
+   * (688 turns, 2% one-in-one-out), a named board post can.
+   */
+  boardReplyPostId: z.string().nullish(),
+  /** When that board reply was recorded. */
+  boardReplyAt: z.number().nullish(),
   cancelledAt: z.number().nullish(),
   /** Append-only decision trail (idempotent: replayed decisions are not re-added). */
   linkHistory: z.array(z.string()).default([]),
@@ -110,7 +135,15 @@ export interface ExpectationView {
   readonly toSessionId: string
   readonly status: ExpectationStatus
   /** Reply observation, independent of the lifecycle (§3.3.2). */
-  readonly replyObservation: 'none' | 'inferred' | 'explicit(awaiting-landing)' | 'explicit' | 'explicit(late)' | 'unknown'
+  readonly replyObservation:
+    | 'none'
+    | 'inferred'
+    | 'explicit(awaiting-landing)'
+    | 'explicit'
+    | 'explicit(late)'
+    | 'board'
+    | 'board(late)'
+    | 'unknown'
   readonly closing: boolean
   readonly linkSource: LinkSource | undefined
   readonly replyMsgId: string | undefined
@@ -137,11 +170,18 @@ export function computeExpectationStatus(record: ExpectationRecord, facts: Expec
   const overdueAt = record.overdueAt ?? undefined
   const explicitId = record.explicitReplyMsgId ?? undefined
   const inferredId = record.inferredReplyMsgId ?? undefined
+  const boardId = record.boardReplyPostId ?? undefined
 
   let replyObservation: ExpectationView['replyObservation']
   let linkSource: LinkSource | undefined
   let replyMsgId: string | undefined
-  if (explicitId !== undefined) {
+  if (boardId !== undefined) {
+    // The board answer wins the display: it is the newest and the most explicit
+    // evidence available, and it is the one that actually closes the wait.
+    linkSource = 'board'
+    replyMsgId = boardId
+    replyObservation = overdueAt !== undefined ? 'board(late)' : 'board'
+  } else if (explicitId !== undefined) {
     linkSource = 'explicit'
     replyMsgId = explicitId
     if (facts.replyLanded === true) {
@@ -162,7 +202,10 @@ export function computeExpectationStatus(record: ExpectationRecord, facts: Expec
   // Closing is explicit-only: an inferred candidate must not make an unanswered
   // request look answered (review ⑧), or an unrelated inbound message would let
   // a genuinely unanswered request escape its timeout.
-  const closing = linkSource === 'explicit' && facts.replyLanded === true
+  // A board link counts as explicit evidence: the answering side wrote the
+  // requestId itself into a durable shared post, so there is nothing left to
+  // infer and no log-landing step to wait for.
+  const closing = boardId !== undefined || (linkSource === 'explicit' && facts.replyLanded === true)
 
   if (record.cancelledAt != null) {
     return { requestId: record.requestId, msgId: record.msgId, fromSessionId: record.fromSessionId, toSessionId: record.toSessionId, status: 'cancelled', replyObservation, closing: false, linkSource, replyMsgId, overdueAt, reason: 'cancelled' }

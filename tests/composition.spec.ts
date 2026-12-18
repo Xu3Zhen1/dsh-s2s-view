@@ -15,7 +15,7 @@ async function harness() {
 }
 
 describe('s2s composition', () => {
-  it('mounts broker + discovery and registers the 12 tools', async () => {
+  it('mounts broker + discovery and registers the 13 tools', async () => {
     const { ctx, registered } = await harness()
     expect(ctx.get('s2sBroker')).toBeDefined()
     expect(ctx.get('s2sDiscovery')).toBeDefined()
@@ -23,7 +23,7 @@ describe('s2s composition', () => {
     // digestPlugin, yet `s2s_digest` registers *first* here. The order below is
     // what this harness actually produces — don't "fix" it to match
     // src/index.ts. Update this list whenever a tool is added or removed.
-    expect(registered.map(t => t.name)).toEqual(['s2s_digest', 's2s_peers', 's2s_sessions', 's2s_latest', 's2s_message', 's2s_resume', 's2s_status', 's2s_expectations', 's2s_reconcile', 's2s_history', 's2s_schedule', 's2s_inbox'])
+    expect(registered.map(t => t.name)).toEqual(['s2s_digest', 's2s_peers', 's2s_sessions', 's2s_latest', 's2s_message', 's2s_resume', 's2s_status', 's2s_expectations', 's2s_reconcile', 's2s_history', 's2s_schedule', 's2s_inbox', 's2s_board'])
     await ctx.fiber.dispose()
   })
 

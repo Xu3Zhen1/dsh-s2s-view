@@ -2027,6 +2027,8 @@ export class S2sLedger extends Service {
       overdueAt: null,
       inferredReplyMsgId: null,
       explicitReplyMsgId: null,
+      boardReplyPostId: null,
+      boardReplyAt: null,
       replyLandedAt: null,
       cancelledAt: null,
       linkHistory: [],
@@ -2075,7 +2077,7 @@ export class S2sLedger extends Service {
    */
   async linkExpectation(
     requestId: string,
-    input: { replyMsgId: string; source: LinkSource; at: number },
+    input: { replyMsgId: string; source: Exclude<LinkSource, 'board'>; at: number },
   ): Promise<{ outcome: 'linked' | 'already-linked' | 'not-found' | 'cancelled' }> {
     return this.serialize(async () => {
       const table = this.opened().table(EXPECTATIONS_TABLE)
@@ -2089,6 +2091,46 @@ export class S2sLedger extends Service {
       const next: ExpectationRecord = input.source === 'explicit'
         ? { ...row, explicitReplyMsgId: input.replyMsgId, linkHistory: history, revision: (row.revision ?? 0) + 1 }
         : { ...row, inferredReplyMsgId: input.replyMsgId, linkHistory: history, revision: (row.revision ?? 0) + 1 }
+      await table.put(requestId, next)
+      return { outcome: 'linked' as const }
+    })
+  }
+
+  /**
+   * Record a board post as the answer to a request (the reply-return loop).
+   *
+   * Why this may close the wait when `linkExpectation` cannot: that method's link
+   * only counts once the reply is confirmed landed in the requester's log, which
+   * presumes a reply *message*. The C4 audit showed an assistant answer cannot be
+   * attributed to a single request, so there is no message to look for. A board
+   * post is the opposite: the answering session writes the `requestId` itself into
+   * a durable artifact that both sides read, so the link is explicit at the source
+   * and needs no inference.
+   *
+   * Idempotent by `postId`; a cancelled expectation stays cancelled (the requester
+   * already stopped waiting) and a `not-found` request id is reported, never
+   * silently created.
+   */
+  async linkBoardReply(
+    requestId: string,
+    postId: string,
+    at: number,
+  ): Promise<{ outcome: 'linked' | 'already-linked' | 'not-found' | 'cancelled' }> {
+    return this.serialize(async () => {
+      const table = this.opened().table(EXPECTATIONS_TABLE)
+      const row = table.get(requestId)
+      if (row === undefined) return { outcome: 'not-found' as const }
+      if (row.cancelledAt != null) return { outcome: 'cancelled' as const }
+      if (row.boardReplyPostId === postId) return { outcome: 'already-linked' as const }
+      const entry = 'board:' + postId + '@' + at
+      const history = row.linkHistory.includes(entry) ? row.linkHistory : [...row.linkHistory, entry]
+      const next: ExpectationRecord = {
+        ...row,
+        boardReplyPostId: postId,
+        boardReplyAt: at,
+        linkHistory: history,
+        revision: (row.revision ?? 0) + 1,
+      }
       await table.put(requestId, next)
       return { outcome: 'linked' as const }
     })

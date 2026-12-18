@@ -46,7 +46,7 @@
 
 缺席的块不挂载(按需加载);`lifecycle`/`budget` 未配置时对应功能关闭。
 
-## 3. 模型工具(12 个)
+## 3. 模型工具(13 个)
 
 按「先看清现场 → 再动手 → 再核对结果」排。工具的 `description` 以 `src/tools.ts` / `src/digest.ts` 为准,下表是它的中文转写 + 使用时机。
 
@@ -64,6 +64,7 @@
 | `s2s_schedule` | 会话内定时注入:`list` 列任务 / `create`(`every_seconds` 周期或 `at_iso` 单次)/ `cancel(job_id)` 取消 | 要给**自己或别的会话**安排一个稍后触发的动作 |
 | `s2s_expectations` | 列**请求/回信**台账:每条的 `requestId`、对端、状态、回信观测(是否有候选/是否明确关联)、逾期时刻、通知任务。`cancel: true` + `request_id` 可撤销一个等待 | 发过 `expect_reply` 后想知道**有没有回、回没到、超没超时**时;不用去看对方会话(见 §7) |
 | `s2s_inbox` | 看/撤**还排在信箱里**的消息:只有目标 dormant 或 `autoResume=deny` 时才落在那儿。`list` 按**交接顺序**列出(先 `high`、再 `normal`、后 `low`,同档内按到达时间),每条带 age / mode / from / priority;`withdraw`(需 `session_id` 指向收方)先问账本再动文件:行可撤 ⇒ 删文件 + 注销行;行已交接 ⇒ 拒;行已终态/并发改/无行/账本未开 ⇒ 按各自真实结果回话,都不假称成功 | 想知道「我发出去的东西**还在排队**吗」,或要收回一条还没交出去的消息时。**已交给 live 目标的消息撤不回来**:`withdraw` 报 `S2S_NOT_RETRACTABLE` 并给出真实状态(`inboxed`/`landed`/`consumed`),不假装成功(见 §9) |
+| `s2s_board` | **共享黑板**(移植自 `dsh-call-session`):`post` 留一条持久笔记、`list`/`read` 读、`close` 归档;**`post` 带 `request_id` 即回传闭环**——由回信方自己点名它回答的是哪个请求, 黑板条目是双方都能读的持久产物, 请求方的期望据此关闭 | 要让别的会话"看到"你留下的状态, 而不是赌一条消息能排到队; 想让请求方不用猜就能确认答复 |
 
 ## 4. 唤醒静止会话流程(name 为主寻址)
 
@@ -79,7 +80,7 @@
 
 - 单元/集成:插件内 `pnpm run typecheck`(0 错)+ `pnpm run test:gate`(**728 passed / 66 files**,逐文件基线在 `tests/.baseline-g2.json`)。
 - profile 载入:`dump-config` 应见 `dsh-s2s` 行且**无** `entry "dsh-s2s" not found`。
-- 全链路:重启 profile 后,在任一会话的工具列表应出现 `s2s_*` **12 项**(`src/tools.ts` 注册 11 个 + `src/digest.ts` 的 `s2s_digest`)。
+- 全链路:重启 profile 后,在任一会话的工具列表应出现 `s2s_*` **13 项**(`src/tools.ts` 注册 12 个 + `src/digest.ts` 的 `s2s_digest`)。
 - 浏览器半边:profile 根要有 `s2s-history-host.mjs` 那一行挂载(见 §1)。缺它时模型工具照常可用,但面板取不到消息——**面板不实时,先查这一行在不在**。
 
 ## 6. 只读会话历史面板(浏览器)
@@ -195,3 +196,34 @@ s2s_inbox {action:"withdraw", msg_id:"m-...", session_id:"session-<收方>"}
 ```
 
 `list` 的 `session_id` 省略时读**本会话**的信箱。`withdraw` 的 `session_id` **必须**给出并指向**收方** —— 文件在收方目录里,省略只会去自己的信箱找,必然找不到。`msg_id` 来自发送回执或上一次 `list`;匹配按**解析出的完整 `msgId`**,不是文件名子串(真实 id 形如 `m-<epoch>-<后缀>`,子串会删掉另一条)。
+
+## 10. 共享黑板与回传闭环(移植自 dsh-call-session)
+
+黑板是一份**双方都能读的持久文件**(默认 `~/.dsh/s2s/board.json`), 数据模型沿用 `dsh-call-session@0.1.8`:
+`{ version, updatedAt, posts: [{ id, topic, content, author, createdAt, status, requestId? }] }`。话题带命名空间, `telemetry:` / `call:` / `sys:` 为**保留前缀**, 写入即拒。
+
+- **写**: `s2s_board {action:"post", topic:"task:build", content:"..."}` —— 写入是 tmp+rename 原子落盘, 同一进程内用串行链, 带 `expected_rev` 时是 CAS(过期即拒, 不覆盖别人的写)。
+- **读**: `list` 按时间倒序(默认 20 条, 上限 100); `read` 报总条数与当前 rev。
+- **归档**: `close` 只把状态改为归档, **不删**; 满了不静默丢最旧的一条, 而是拒绝新写并说明原因。
+
+### 10.1 回传闭环(为什么它能闭环, 而 `auto_return` 不能)
+
+C4 的实测结论是「一个回答**无法唯一归属**到一条请求」(688 个含入站回合里只有 2% 是一入一出), 所以自动回传被放弃。
+黑板换了个方向: **由回信方自己点名**它回答的是哪个请求 ——
+
+```text
+# B 侧(回答方):把结果贴到黑板, 并写明它回答 req-...
+s2s_board {action:"post", topic:"task:build", content:"构建通过, 详见 ...", request_id:"req-..."}
+
+# A 侧(请求方):无需认领
+s2s_expectations {request_id:"req-..."}
+  → reply: board ... ｜ status: replied
+```
+
+- 关闭条件是 `boardReplyPostId` 存在, **不需要**"回信落进本会话日志"这一步 —— 台账条目本身就是双方可读的产物, 与"猜哪条 assistant 消息是答复"是两件事。
+- 迟到的黑板答复**保留 `overdueAt`**, 显示为 `board(late)`; 已 `cancelled` 的请求不会因为黑板答复而复活。
+
+### 10.2 宿主兼容(0.3.0-rc.1)
+
+`peerDependencies` 的三段区间 `^0.1.0-rc.6 || ^0.2.0-rc.1 || ^0.3.0-rc.1` **同时覆盖 0.3.0-rc.1 与 0.3.0-rc.2**:
+这两个版本之间, 六个 peer 包只有 `package.json`/README/注释差异(`dsh-tools` 一条注释、`dsh-session-projection` 两条注释、`dsh-agent-loop` 只改了被废弃的 `agents` 配置项)。**0.4.0-rc.1 不在区间内**; 该区间会顺带放过 `0.3.0-rc.4`, 而 rc.4 没有 G7/G8 记录 —— 升到 rc.4 时须重跑端到端。

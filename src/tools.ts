@@ -13,6 +13,9 @@ import { normalizeDeliveryMode, S2S_DELIVERY_MODES } from './broker.ts'
 import type { S2sDiscoveryService, S2sResolveResult, S2sSessionInfo } from './discovery.ts'
 import { S2sLifecycleService, type S2sRefusedOutcome } from './lifecycle.ts'
 import { entryPriority } from './mailbox.ts'
+import { S2sBoard, isBoardRefusal } from './board.ts'
+import { homedir } from 'node:os'
+import { join } from 'node:path'
 import type { S2sBudget, S2sThreadEntry } from './budget.ts'
 import type { S2sScheduleService } from './schedule.ts'
 import { noteLedger, readLedger, type S2sLedger } from './ledger.ts'
@@ -2000,6 +2003,68 @@ if (clamps.length === 0) {
             : 's2s_inbox: no queued file for ' + args.msg_id + ' in ' + shortId(mailboxOwner) + '\'s mailbox. The ledger was not open, so nothing could be checked either way.' }
         }
         return { text: 'action must be list | withdraw.' }
+      },
+    }),
+    defineTool({
+      name: 's2s_board',
+      description: 'Shared blackboard for sessions: post a durable note, read the board, or close a post. Ported from dsh-call-session so a session can leave state where another session will look, instead of hoping a message survives a queue. `post` with `request_id` is the reply-return loop: the posting side names the request it answers, the post is the durable artifact, and the requester\'s expectation closes on it — no attribution guess (that was measured impossible: 688 turns, only 2% one-in-one-out). Topics are namespaced; telemetry:, call: and sys: are reserved.',
+      parameters: {
+        action: { type: 'string', required: true, description: 'post | list | read | close' },
+        topic: { type: 'string', description: 'post/list: namespaced topic, e.g. "task:build". Reserved prefixes telemetry:/call:/sys: are refused.' },
+        content: { type: 'string', description: 'post: the note body.' },
+        request_id: { type: 'string', description: 'post: the requestId this post answers. Presence closes that expectation for the requester (the reply-return loop).' },
+        post_id: { type: 'string', description: 'close: the post to archive.' },
+        limit: { type: 'number', description: 'list: newest-first cap (default 20, max 100).' },
+        expected_rev: { type: 'string', description: 'post/close: the rev this write was based on. A stale value is refused instead of overwriting another writer.' },
+        path: { type: 'string', description: 'Optional board file path (default ~/.dsh/s2s/board.json).' },
+      },
+      output: OUTPUT,
+      execute: async function(args, exec) {
+        const boardPath = args.path !== undefined && args.path.length > 0 ? args.path : join(homedir(), '.dsh', 's2s', 'board.json')
+        const board = new S2sBoard(boardPath)
+        if (args.action === 'read') {
+          const state = await board.read()
+          return { text: 's2s_board: ' + state.posts.length + ' post(s) in ' + boardPath + (state.warning === undefined ? '' : ' (' + state.warning + ')') + ' — rev=' + (await board.rev()).slice(0, 12) }
+        }
+        if (args.action === 'list') {
+          const posts = await board.list({ ...(args.topic === undefined ? {} : { topic: args.topic }), ...(args.limit === undefined ? {} : { limit: args.limit }) })
+          if (posts.length === 0) return { text: 's2s_board: no posts' + (args.topic === undefined ? '' : ' for topic ' + args.topic) + '.' }
+          const lines = posts.map(function(post) {
+            const body = post.content.replace(/\s+/g, ' ').slice(0, 100)
+            return '- ' + post.id + '  [' + post.topic + ']  ' + (post.author ?? '-') + (post.requestId === undefined ? '' : '  answers="' + post.requestId + '"') + '\n    ' + body
+          })
+          return { text: 's2s_board: ' + posts.length + ' post(s), newest first.\n' + lines.join('\n') }
+        }
+        if (args.action === 'post') {
+          if (args.topic === undefined || args.content === undefined) return { text: 'post needs topic and content.' }
+          const outcome = await board.post({
+            topic: args.topic,
+            content: args.content,
+            ...(exec.agent?.id === undefined ? {} : { author: String(exec.agent.id) }),
+            ...(args.request_id === undefined ? {} : { requestId: args.request_id }),
+            ...(args.expected_rev === undefined ? {} : { expectedRev: args.expected_rev }),
+          })
+          if (isBoardRefusal(outcome)) return { text: 's2s_board: post refused (' + outcome.reason + ') — nothing was written.' }
+          let closure = ''
+          if (args.request_id !== undefined && ledger !== undefined && ledger.isOpen) {
+            const linked = await ledger.linkBoardReply(args.request_id, outcome.id, Date.now())
+            closure = linked.outcome === 'linked'
+              ? ' That request is now closed as replied(board).'
+              : linked.outcome === 'already-linked'
+                ? ' That request was already linked to this post.'
+                : linked.outcome === 'cancelled'
+                  ? ' That request was already cancelled, so the post answers nothing.'
+                  : ' No expectation matches that request_id, so nothing was closed.'
+          }
+          return { text: 'Posted ' + outcome.id + ' to [' + outcome.topic + '] (rev ' + (await board.rev()).slice(0, 12) + ').' + closure }
+        }
+        if (args.action === 'close') {
+          if (args.post_id === undefined) return { text: 'close needs post_id.' }
+          const outcome = await board.close(args.post_id, args.expected_rev === undefined ? {} : { expectedRev: args.expected_rev })
+          if (isBoardRefusal(outcome)) return { text: 's2s_board: close refused (' + outcome.reason + ') — nothing changed.' }
+          return { text: 'Closed ' + args.post_id + ' (archived, not deleted).' }
+        }
+        return { text: 'action must be post | list | read | close.' }
       },
     }),
   ]
