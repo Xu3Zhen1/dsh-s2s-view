@@ -334,7 +334,7 @@ export class S2sLifecycleService extends Service {
    *   in the mailbox. `'resumed'` and `'already-live'` must not be merged: the
    *   first means a wake happened, the second means it did not.
    */
-  async queueForDormant(entry: { sessionId: string; from: string; text: string; replyTo?: string; msgId: string; mode?: 'queue' | 'steer' }): Promise<S2sQueueOutcome> {
+  async queueForDormant(entry: { sessionId: string; from: string; text: string; replyTo?: string; msgId: string; mode?: 'queue' | 'steer'; priority?: 'high' | 'normal' | 'low' }): Promise<S2sQueueOutcome> {
     const record: MailboxEntry = {
       msgId: entry.msgId,
       from: entry.from,
@@ -344,8 +344,13 @@ export class S2sLifecycleService extends Service {
       // mode the sender chose while the target was still dormant. Without this
       // the choice would be lost exactly on the path that has the longest gap
       // between "sent" and "handed over".
-      ...(entry.mode === undefined || entry.mode === 'queue' ? {} : { mode: entry.mode }),
-      createdAt: Date.now(),
+            ...(entry.mode === undefined || entry.mode === 'queue' ? {} : { mode: entry.mode }),
+            // Same reason as `mode`: the queue order is decided at drain time,
+            // so the sender's priority has to survive on disk. `'normal'` is
+            // omitted — it is the documented default and writing it would make
+            // every entry differ from the pre-field ones for no reason.
+            ...(entry.priority === undefined || entry.priority === 'normal' ? {} : { priority: entry.priority }),
+            createdAt: Date.now(),
     }
     await this.mailbox.enqueue(entry.sessionId, record)
     if (this.config.autoResume !== 'allow') return 'queued'
@@ -667,6 +672,28 @@ export class S2sLifecycleService extends Service {
    * path call it directly after a wake.
    */
   async drain(sessionId: string): Promise<{ delivered: number; refused: Array<{ msgId: string; code: S2sErrorCode; message: string; cancelOutcome: string }> }> {
+    // The queued mailbox is the ONLY place this plugin can still order or
+    // retract a message: once `drain` hands an entry over it lives in the
+    // host's inbox, whose order and contents are the host's business.
+    // These two thin wrappers keep the mailbox itself private.
+    return this.drainInner(sessionId)
+  }
+
+  /** Non-destructive view of one session's queued entries (priority + age). */
+  async queuedFor(sessionId: string): Promise<MailboxEntry[]> {
+    return this.mailbox.peek(sessionId)
+  }
+
+  /**
+   * Remove one queued entry. `true` means a file existed and is now gone; the
+   * ledger row is the caller's business, because only the caller knows whether
+   * this is a sender withdraw or a recipient discard.
+   */
+  async withdrawQueued(sessionId: string, msgId: string): Promise<boolean> {
+    return this.mailbox.remove(sessionId, msgId)
+  }
+
+  private async drainInner(sessionId: string): Promise<{ delivered: number; refused: Array<{ msgId: string; code: S2sErrorCode; message: string; cancelOutcome: string }> }> {
     const agent = this.ctx.agents.get(SessionId(sessionId))
     if (agent === undefined) return { delivered: 0, refused: [] }
     const ledger = this.ctx.get('s2sLedger') as S2sLedger | undefined
@@ -778,7 +805,16 @@ export class S2sLifecycleService extends Service {
       // Same `msgId=` header as the broker's live path: the ledger derives
       // `landed` by finding this token in the target's session log, so both
       // delivery paths must emit it or dormant deliveries can never land.
-      const text = `[s2s-lifecycle message] msgId=${entry.msgId} from=${entry.from} queued-at=${new Date(entry.createdAt).toISOString()} replyTo=${entry.replyTo ?? '-'}
+      const header = `[s2s-lifecycle message] msgId=${entry.msgId} from=${entry.from} queued-at=${new Date(entry.createdAt).toISOString()} replyTo=${entry.replyTo ?? '-'}`
+      // ★ The priority has to be visible HERE or it is invisible where it
+      // matters: this is the dormant path, the only one whose order priority
+      // actually decides. Second line, for the same reason as the broker's live
+      // path — the header is parsed positionally elsewhere in this repo.
+      const text = entry.priority === undefined || entry.priority === 'normal'
+        ? `${header}
+${entry.text}`
+        : `${header}
+[s2s-priority] ${entry.priority}
 ${entry.text}`
       const userMessage = createUserMessage({
         content: [{ type: 'text', text }],

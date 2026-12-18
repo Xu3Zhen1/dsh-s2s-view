@@ -46,7 +46,7 @@
 
 缺席的块不挂载(按需加载);`lifecycle`/`budget` 未配置时对应功能关闭。
 
-## 3. 模型工具(11 个)
+## 3. 模型工具(12 个)
 
 按「先看清现场 → 再动手 → 再核对结果」排。工具的 `description` 以 `src/tools.ts` / `src/digest.ts` 为准,下表是它的中文转写 + 使用时机。
 
@@ -56,13 +56,14 @@
 | `s2s_peers` | 列**当前项目**内在线的对端会话(标题+状态);默认本项目,`all=true` 列所有项目 | 要发消息/唤醒前,先拿准确的**标题**当地址 |
 | `s2s_sessions` | 列**当前项目**内的已知会话(标题+短 id+三态 live-idle/live-busy/dormant);默认本项目,`all=true` 列所有项目 | 需要找 **dormant** 会话(peers 只列 live)或按 `query` 过滤时 |
 | `s2s_latest` | 在一条 **lineage** 里取**最新**的那个会话:按 name(标题)或 `session_id` 锚定任一成员,宿主追溯其 lineage 并返回最近创建的合格成员;缺 `createdAt` 的成员报为 unrankable,永不被选中。只读,只寻址不发送 | **交接之后**:要把消息发给继任者,而不是被它取代的那个会话 |
-| `s2s_message` | 按 **name(标题,现读)** 或 `session_id` 发消息(带预算检查);live 会话立即投递,dormant 会话入队,`autoResume=allow` 时同时拉起。**`expect_reply: true`** 为这条消息开一个请求(回执带 `requestId`);**`reply_to_request_id`** 把这条消息显式挂成某个请求的回信 | 常规投递。**投递回执 ≠ 已送达**,见下面的 `reconcile`;要等答复见 §7 |
+| `s2s_message` | 按 **name(标题,现读)** 或 `session_id` 发消息(带预算检查);live 会话立即投递,dormant 会话入队,`autoResume=allow` 时同时拉起。**`expect_reply: true`** 为这条消息开一个请求(回执带 `requestId`);**`reply_to_request_id`** 把这条消息显式挂成某个请求的回信;**`priority`**(`high`/`normal`/`low`,默认 `normal`)只排**信箱**的交接顺序(目标 dormant 或 `autoResume=deny` 时才有意义),**不重排** live 目标 inbox 里已有的东西 | 常规投递。**投递回执 ≠ 已送达**,见下面的 `reconcile`;要等答复见 §7 |
 | `s2s_resume` | 用 **name(标题)** 点名(主寻址)或 `session_id` 显式唤醒 dormant:入信箱;`autoResume=allow` 则 `AgentRegistry.resume` 拉起并把队列交给它 | 明确要让一个静止会话醒过来并处理堆积消息时 |
 | `s2s_status` | **自检**:ledger 后端与是否打开、各会话队列深度、上次 resume 的 preset 结果、history 是否持久;`session_id` 给出时还报该会话的 `delivery:`/`activity:`/`consumption:` 三行,以及全局的 `expectations:`/`sweep:` 两行(超时巡检状态与交付保证)。数值是**取样快照**,会漂 | 投递/唤醒行为反常时先跑它——用来区分**真降级**与**静默降级** |
 | `s2s_reconcile` | 按 `msgId` 是否真出现在目标**会话日志**里,把已登记投递从 `inboxed` 推进到 `landed`——这就是把「写进信箱」变成「已送达」的判定步骤。可重复调用:进度单调、终态行不复活 | 想知道消息**到底进没进**对方日志时(`s2s_message` 的"queued"只是入队) |
 | `s2s_history` | **多源合并**的最近消息:ledger 打开时以 ledger 为权威,目标**会话日志**作为「无存储后端也能跨重启」的兜底,进程内 memory 也参与。每行标 `source`,某源查空会**显式说明**而不是看起来像"没有消息" | 要读消息内容/复盘往来时;也用于 ledger 未登记(untracked)的投递——那些 `reconcile` 看不到 |
 | `s2s_schedule` | 会话内定时注入:`list` 列任务 / `create`(`every_seconds` 周期或 `at_iso` 单次)/ `cancel(job_id)` 取消 | 要给**自己或别的会话**安排一个稍后触发的动作 |
 | `s2s_expectations` | 列**请求/回信**台账:每条的 `requestId`、对端、状态、回信观测(是否有候选/是否明确关联)、逾期时刻、通知任务。`cancel: true` + `request_id` 可撤销一个等待 | 发过 `expect_reply` 后想知道**有没有回、回没到、超没超时**时;不用去看对方会话(见 §7) |
+| `s2s_inbox` | 看/撤**还排在信箱里**的消息:只有目标 dormant 或 `autoResume=deny` 时才落在那儿。`list` 按**交接顺序**列出(先 `high`、再 `normal`、后 `low`,同档内按到达时间),每条带 age / mode / from / priority;`withdraw`(需 `session_id` 指向收方)先问账本再动文件:行可撤 ⇒ 删文件 + 注销行;行已交接 ⇒ 拒;行已终态/并发改/无行/账本未开 ⇒ 按各自真实结果回话,都不假称成功 | 想知道「我发出去的东西**还在排队**吗」,或要收回一条还没交出去的消息时。**已交给 live 目标的消息撤不回来**:`withdraw` 报 `S2S_NOT_RETRACTABLE` 并给出真实状态(`inboxed`/`landed`/`consumed`),不假装成功(见 §9) |
 
 ## 4. 唤醒静止会话流程(name 为主寻址)
 
@@ -76,9 +77,9 @@
 
 ## 5. 验证
 
-- 单元/集成:插件内 `pnpm run typecheck`(0 错)+ `pnpm run test:gate`(**719 passed / 65 files**,逐文件基线在 `tests/.baseline-g2.json`)。
+- 单元/集成:插件内 `pnpm run typecheck`(0 错)+ `pnpm run test:gate`(**728 passed / 66 files**,逐文件基线在 `tests/.baseline-g2.json`)。
 - profile 载入:`dump-config` 应见 `dsh-s2s` 行且**无** `entry "dsh-s2s" not found`。
-- 全链路:重启 profile 后,在任一会话的工具列表应出现 `s2s_*` **11 项**(`src/tools.ts` 注册 10 个 + `src/digest.ts` 的 `s2s_digest`)。
+- 全链路:重启 profile 后,在任一会话的工具列表应出现 `s2s_*` **12 项**(`src/tools.ts` 注册 11 个 + `src/digest.ts` 的 `s2s_digest`)。
 - 浏览器半边:profile 根要有 `s2s-history-host.mjs` 那一行挂载(见 §1)。缺它时模型工具照常可用,但面板取不到消息——**面板不实时,先查这一行在不在**。
 
 ## 6. 只读会话历史面板(浏览器)
@@ -170,3 +171,27 @@ s2s_expectations(request_id="req-…", cancel=true)   # 不再等这条
 - **同宿主/单进程**拓扑;跨进程/跨机 DSH 请用上游 @dpskh/a2a;非 DSH 标准 A2A agent 需网关类插件。
 - 与非 s2s 的 mesh(`a2a_*`)勿同挂:双 hub/双工具族/重复 presence。
 - 命令面 `/s2s` 已随裁剪移除;live 多会话 join 依赖工具直连与 future broker。
+
+## 9. 排队消息的优先级与撤回
+
+消息只有**还没交给宿主**的时候才归本插件管。目标 dormant,或 `lifecycle.autoResume` 为 `deny`,它才落进信箱 `~/.dsh/s2s/mailboxes/<sessionId>/<15 位 createdAt>-<msgId>.json`(一个文件一条,前缀让 `readdir` 本身就是时间序);`drain` 读一条删一条交给宿主。live 目标的投递走 `agent.followup`/`inject`,消息随即进了**对方的 inbox** —— 那一刻起它就不在本插件手里。
+
+- **优先级只作用于信箱**:`s2s_message` 的 `priority`(`high`/`normal`/`low`,默认 `normal`)决定**交接顺序** —— drain 时先交 `high`,再 `normal`,最后 `low`;同一档内仍按到达时间。**字段出现之前写下的旧条目按 `normal` 算**。它**不重排**已进入 live 目标 inbox 的东西:那个队列是宿主的。
+- **硬边界**:已交接的消息活在宿主 inbox 里,重排或抽出等于**写别人的队列**(`AGENTS.md` I3)。所以 `s2s_inbox` 的 `withdraw` 只对**还在信箱**的条目生效,并且**先问账本再动文件**:
+  - 行是 `inboxed`/`landed`/`consumed` ⇒ 报 `S2S_NOT_RETRACTABLE` 并给出真实状态,**一个文件都不删**;
+  - 行是 `cancelled`/`dead_letter`/`legacy_unverifiable`(这类恰恰**会保留文件**) ⇒ 已不可投递,只清残留文件,回执明说"账本行未变",**不说"已离开信箱"**;
+  - 行被并发写(`conflict`) ⇒ **什么都不删**,让人重试;
+  - 账本没有这一行(`not-found`) ⇒ 文件才是权威,删文件并说明"没有可注销的行";
+  - 账本未打开 ⇒ 只删文件,并明说**行状态未变**。
+  任何一条分支都不许把"没办成"写成"办成了"(`AGENTS.md` I1)。
+- **三种 `cancel` 互不冒充**:`s2s_schedule cancel` 撤的是**定时任务**(`job_id`);`s2s_expectations cancel` 撤的是**一个等待中的请求**(`request_id`);`s2s_inbox withdraw` 撤的是**一条还排在信箱里的消息**(`msg_id`)。作用对象不同,拿一个解释另一个必然读错。
+
+```text
+# 看:按交接顺序列出 high → normal → low(同档按到达),带 age / mode / from
+s2s_inbox {action:"list", session_id:"session-..."}
+
+# 撤:session_id 必须指向收方(信箱是收方的);已交接的报 S2S_NOT_RETRACTABLE,不给假成功
+s2s_inbox {action:"withdraw", msg_id:"m-...", session_id:"session-<收方>"}
+```
+
+`list` 的 `session_id` 省略时读**本会话**的信箱。`withdraw` 的 `session_id` **必须**给出并指向**收方** —— 文件在收方目录里,省略只会去自己的信箱找,必然找不到。`msg_id` 来自发送回执或上一次 `list`;匹配按**解析出的完整 `msgId`**,不是文件名子串(真实 id 形如 `m-<epoch>-<后缀>`,子串会删掉另一条)。

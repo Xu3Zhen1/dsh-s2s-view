@@ -20,6 +20,14 @@ export type S2sErrorCode =
   | 'S2S_ARCHIVED_TARGET'
   | 'S2S_SUBAGENT_TARGET'
   | 'S2S_TARGET_POLICY_UNAVAILABLE'
+  /**
+   * The message already left the mailbox: it was handed into the target's
+   * inbox, so this plugin cannot take it back. A distinct code exists so a
+   * caller can tell "cannot withdraw, too late" from "no such message" —
+   * reporting both as the same thing would be an overclaim in one direction
+   * and a false absence in the other.
+   */
+  | 'S2S_NOT_RETRACTABLE'
 
 export class S2sError extends HarnessError {
   override readonly code: S2sErrorCode
@@ -28,4 +36,3 @@ export class S2sError extends HarnessError {
     this.code = code
   }
 }
-

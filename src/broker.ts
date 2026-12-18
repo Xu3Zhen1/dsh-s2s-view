@@ -59,6 +59,14 @@ export interface S2sDeliverInput {
   replyTo?: string
   /** Defaults to `'queue'`; see {@link S2sDeliveryMode}. */
   mode?: S2sDeliveryMode
+  /**
+   * Queue priority, used ONLY while the message is still in the mailbox.
+   *
+   * On the live path the message is handed over immediately, so the field is
+   * inert there — it exists so a dormant target can still be told that this
+   * message was marked urgent, and so the header the recipient reads says so.
+   */
+  priority?: 'high' | 'normal' | 'low'
 }
 
 export interface S2sBrokerRecord extends S2sDeliverInput {
@@ -136,7 +144,18 @@ export class S2sBroker extends Service {
     // this the id existed only in this process's Map and a delivery could not
     // be matched to its log entry after a restart. Ledger `landed` derivation
     // depends on finding this token in the target's log.
-    const text = `[s2s message] msgId=${input.msgId} from=${input.from} at=${new Date().toISOString()}${input.replyTo ? ` replyTo=${input.replyTo}` : ''}
+    // Priority goes on a SECOND line, never inside the header.
+    // The browser half parses that header positionally (`at=… replyTo=…\n`), so
+    // an extra token in the middle cost it `replyTo` and pushed the token into
+    // the body — measured 2026-12-18 by running the real regex. A separate line
+    // keeps every existing parser byte-compatible while still telling the
+    // recipient, and anything reading the log, that this one was marked urgent.
+    const header = `[s2s message] msgId=${input.msgId} from=${input.from} at=${new Date().toISOString()}${input.replyTo ? ` replyTo=${input.replyTo}` : ''}`
+    const text = input.priority === undefined || input.priority === 'normal'
+      ? `${header}
+${input.text}`
+      : `${header}
+[s2s-priority] ${input.priority}
 ${input.text}`
     const userMessage = createUserMessage({
       content: [{ type: 'text', text }],
@@ -249,4 +268,3 @@ ${input.text}`
     }
   }
 }
-

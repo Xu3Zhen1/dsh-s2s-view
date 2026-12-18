@@ -26,6 +26,7 @@
     "tests/expectations.spec.ts": 19,
     "tests/history-events.spec.ts": 8,
     "tests/history.spec.ts": 6,
+    "tests/inbox.spec.ts": 11,
     "tests/index.spec.ts": 9,
     "tests/judge.spec.ts": 5,
     "tests/latest-of.spec.ts": 22,
@@ -48,7 +49,7 @@
     "tests/lifecycle.spec.ts": 9,
     "tests/lineage.spec.ts": 13,
     "tests/mailbox.helpers.spec.ts": 1,
-    "tests/mailbox.spec.ts": 4,
+    "tests/mailbox.spec.ts": 9,
     "tests/projection-read.spec.ts": 6,
     "tests/reasoning-hygiene.spec.ts": 6,
     "tests/reconcile-cache-observability.spec.ts": 7,
@@ -67,5 +68,5 @@
     "tests/window-limits.spec.ts": 5,
     "tests/zombie.spec.ts": 10
   },
-  "total": 719
+  "total": 735
 }

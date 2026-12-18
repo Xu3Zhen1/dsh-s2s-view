@@ -34,7 +34,7 @@
 - **进程内投递**:`S2sBroker.deliver(sessionId, {from,text})` → `ctx.agents.get(...)` → `agent.followup`(空闲)/`inject`(忙碌)。零网络、零序列化。
 - **name 主寻址**:`s2s_resume(name: "开发", ...)` / `s2s_message(name: "产品", ...)`;标题取自**标题缓存**(0.1.7+ 读宿主的零 I/O 投影缓存,其余宿主读本地缓存),因此**改名在下一个标题检查点后生效**,而非同一瞬间;同名→`ambiguous`(用 `session_id` 消歧),查无→`not-found`+候选。
 - **拉起静止会话**:入信箱 → `autoResume=allow` 时 `AgentRegistry.resume` 拉起 → 投递;拉起的会话保留 live-idle(不自动归眠)。
-- **10 个模型工具**:`s2s_digest`(列已知会话的停止点:标题、短 id、最后活动时间、最后事件类型、回合是否仍开着;只给元数据不给正文)/ `s2s_peers`(本项目 live)/ `s2s_sessions`(本项目 标题+三态;`all=true` 全量)/ `s2s_latest`(在一条 lineage 里取最新的那个会话;交接后按名投递到继任者而不是被替代者)/ `s2s_message`(发/唤醒)/ `s2s_resume`(显式唤醒)/ `s2s_status`(自检:ledger 后端与是否打开、各会话队列深度、上次 resume 的 preset 结果、history 是否持久;用于区分**真降级**与**静默降级**)/ `s2s_reconcile`(按 `msgId` 是否出现在目标会话日志里,把已登记投递从 `inboxed` 推进到 `landed`;可重复调用、进度单调)/ `s2s_history`(多源合并的最近消息:ledger 权威、目标会话日志兜底、进程内 memory 参与,每行标 source)/ `s2s_schedule`(会话内定时注入)。
+- **12 个模型工具**:`s2s_digest`(列已知会话的停止点:标题、短 id、最后活动时间、最后事件类型、回合是否仍开着;只给元数据不给正文)/ `s2s_peers`(本项目 live)/ `s2s_sessions`(本项目 标题+三态;`all=true` 全量)/ `s2s_latest`(在一条 lineage 里取最新的那个会话;交接后按名投递到继任者而不是被替代者)/ `s2s_message`(发/唤醒;`priority` 只排**信箱**的交接顺序,不进 live 目标的 inbox)/ `s2s_resume`(显式唤醒)/ `s2s_status`(自检:ledger 后端与是否打开、各会话队列深度、上次 resume 的 preset 结果、history 是否持久;用于区分**真降级**与**静默降级**)/ `s2s_reconcile`(按 `msgId` 是否出现在目标会话日志里,把已登记投递从 `inboxed` 推进到 `landed`;可重复调用、进度单调)/ `s2s_history`(多源合并的最近消息:ledger 权威、目标会话日志兜底、进程内 memory 参与,每行标 source)/ `s2s_schedule`(会话内定时注入)/ `s2s_expectations`(请求/回信台账:每条的 `requestId`、状态、回信观测、逾期时刻;`cancel` 撤掉一个等待)/ `s2s_inbox`(看/撤**还排在信箱里**的消息:`list` 按 `high`→`normal`→`low` 的交接顺序列,`withdraw` 撤一条仍未交出的;已交到宿主 inbox 的报 `S2S_NOT_RETRACTABLE`,不给假成功)。
 - **只读会话历史面板**:DSH Web 侧栏入口 + 可并存的浮层;消息页由 host 半边的 `/api/s2s-history/events` 推送变化(SSE),面板据此刷新,不靠轮询;点一条会话即跳转。仅读,不改写任何会话。
 - **持久信箱**:`~/.dsh/s2s/mailboxes/<sessionId>/*.json`,原子写、时序命名、损坏自愈。
 - **按需加载**:`lifecycle`/`budget` 配置块缺席即不挂载;broker/discovery/tools 恒挂(核心)。
@@ -128,7 +128,7 @@
 ```sh
 pnpm install
 pnpm run typecheck     # G1 · 0 错
-pnpm run test          # 跑一遍,看输出(616 passed / 56 files)
+pnpm run test          # 跑一遍,看输出(728 passed / 66 files)
 pnpm run test:gate     # G2 · 同上跑一遍,但按"每个 spec 文件的用例数不得低于基线"判定
 pnpm run build         # G3 · 三份产物,见下
 ```

@@ -12,6 +12,7 @@ import type { S2sBroker } from './broker.ts'
 import { normalizeDeliveryMode, S2S_DELIVERY_MODES } from './broker.ts'
 import type { S2sDiscoveryService, S2sResolveResult, S2sSessionInfo } from './discovery.ts'
 import { S2sLifecycleService, type S2sRefusedOutcome } from './lifecycle.ts'
+import { entryPriority } from './mailbox.ts'
 import type { S2sBudget, S2sThreadEntry } from './budget.ts'
 import type { S2sScheduleService } from './schedule.ts'
 import { noteLedger, readLedger, type S2sLedger } from './ledger.ts'
@@ -643,6 +644,11 @@ export function buildTools(deps: { ctx: Context; broker: S2sBroker; discovery: S
           enum: ['queue', 'steer'],
           description: 'How to hand the message to a session that is MID-TURN. "queue" (default) gives it an ordinary follow-up turn that runs after the current turn ends - the driver is woken, so it cannot be lost. "steer" injects into the running turn at its next step boundary: faster, but it carries NO delivery guarantee (a cancelled turn can discard it) and the target sees it as a remark inside its current task, not as a new task. An idle target always gets a follow-up turn either way.',
         },
+        priority: {
+          type: 'string',
+          enum: ['high', 'normal', 'low'],
+          description: 'Queue priority for a target that is NOT live yet (dormant / mailbox). At drain time the mailbox hands over high first, then normal, then low, keeping arrival order inside one priority. It does not reorder work already inside a live target\'s inbox - that queue belongs to the host, and nothing here writes into it.',
+        },
       },
       output: OUTPUT,
       // T29 (review must-fix 2): the self refusal is a real `S2sError` thrown by
@@ -693,7 +699,12 @@ export function buildTools(deps: { ctx: Context; broker: S2sBroker; discovery: S
             const from = args.from ?? String(exec.agent?.id ?? 'unknown')
             // Validated once, here, so BOTH delivery paths receive the same value
             // and a typo cannot silently fall back to the default.
-            const mode = normalizeDeliveryMode(args.mode)
+      const mode = normalizeDeliveryMode(args.mode)
+      // Validated by the schema enum, but narrowed here as well: a value the
+      // schema and this line disagree on must fall back to the default rather
+      // than reach the mailbox as an unknown rank.
+      const priority: 'high' | 'normal' | 'low' | undefined =
+        args.priority === 'high' || args.priority === 'low' || args.priority === 'normal' ? args.priority : undefined
             if (mode === undefined) {
               throw new S2sError('Refused: mode must be one of ' + S2S_DELIVERY_MODES.join(' / ') + ' (got ' + JSON.stringify(args.mode) + ').', 'S2S_INVALID_MESSAGE')
             }
@@ -877,7 +888,7 @@ export function buildTools(deps: { ctx: Context; broker: S2sBroker; discovery: S
                       : 'The claim was lost to a concurrent writer, so this attempt does not own the row.'
                 return { text: 'NOT delivered: the ledger refused to hand over "' + labelOf(resolved) + '" (' + claim.reason + '). ' + why + callerNote + (warn === undefined ? '' : '\n[s2s-budget] ' + warn) }
               }
-              const delivered = broker.deliver(resolved.sessionId, { from: from, text: outgoingText, msgId: msgId, ...(args.reply_to === undefined ? {} : { replyTo: args.reply_to }), ...(mode === undefined ? {} : { mode: mode }) })
+              const delivered = broker.deliver(resolved.sessionId, { from: from, text: outgoingText, msgId: msgId, ...(args.reply_to === undefined ? {} : { replyTo: args.reply_to }), ...(mode === undefined ? {} : { mode: mode }), ...(priority === undefined ? {} : { priority: priority }) })
               const state = delivered.state
               // `absent` means no live agent was there after all — the message was
               // handed to nobody, so the ledger must keep it `queued`. Marking it
@@ -932,7 +943,7 @@ export function buildTools(deps: { ctx: Context; broker: S2sBroker; discovery: S
               return { text: 'Handed to "' + labelOf(resolved) + '"' + matchNote + ' ' + how + ' — state=' + state + '.' + pending + ' This means the agent accepted it, NOT that it is in the target\'s log yet; that is what s2s_reconcile (or s2s_history) confirms.' + callerNote + (warn === undefined ? '' : '\n[s2s-budget] ' + warn) }
             }
             if (lifecycle === undefined) return { text: '"' + labelOf(resolved) + '" is dormant; ' + (deps.lifecycleConfigured ? wakeUnavailable : 'no lifecycle is configured') + '. No wake requested.' + callerNote }
-            const outcome = await lifecycle.queueForDormant({ sessionId: resolved.sessionId, from: from, text: outgoingText, msgId: msgId, ...(args.reply_to === undefined ? {} : { replyTo: args.reply_to }), ...(mode === undefined ? {} : { mode: mode }) })
+              const outcome = await lifecycle.queueForDormant({ sessionId: resolved.sessionId, from: from, text: outgoingText, msgId: msgId, ...(args.reply_to === undefined ? {} : { replyTo: args.reply_to }), ...(mode === undefined ? {} : { mode: mode }), ...(priority === undefined ? {} : { priority: priority }) })
               // A wake hands the whole mailbox over to the agent that just came
               // up, so the same "inboxed until the hourly sweep" lag applies to
               // every row it drained — re-judge them on the same short delay as a
@@ -1907,6 +1918,88 @@ if (clamps.length === 0) {
           return { text: ok ? 'Cancelled ' + args.job_id + '.' : 'No job ' + args.job_id + '.' }
         }
         return { text: 'action must be list | create | cancel.' }
+      },
+    }),
+    defineTool({
+      name: 's2s_inbox',
+      description: 'See, or withdraw, messages still QUEUED in the plugin mailbox — the one place a queued message is still ours. A message only lands there when the target is dormant or `autoResume` is deny; once it is handed to a live session it lives in that session\'s inbox and is out of reach. `list` prints the hand-over order (high, then normal, then low; arrival order inside one priority) with age and mode. `withdraw` removes one queued message and cancels its ledger row; for a message that was already handed over it refuses with S2S_NOT_RETRACTABLE and says which state it is in, rather than reporting a withdrawal that did not happen.',
+      parameters: {
+        action: { type: 'string', required: true, description: 'list | withdraw' },
+        session_id: { type: 'string', description: 'Whose mailbox to read (default: this session).' },
+        msg_id: { type: 'string', description: 'withdraw only: the msgId from the send receipt, or from a previous list.' },
+      },
+      output: OUTPUT,
+      execute: async function(args, exec) {
+        if (lifecycle === undefined) return { text: 's2s inbox needs the lifecycle block (the mailbox lives there): add a lifecycle config block.' }
+        const target = args.session_id === undefined || args.session_id.length === 0 ? String(exec.agent?.id ?? '') : args.session_id
+        if (target.length === 0) return { text: 's2s_inbox needs a session_id (or run it from a session).' }
+        if (args.action === 'list') {
+          const entries = await lifecycle.queuedFor(target)
+          if (entries.length === 0) {
+            return { text: 's2s_inbox: nothing queued for ' + shortId(target) + '. A message that was already handed over is not in the mailbox — its state is in s2s_status (delivery:) or s2s_reconcile.' }
+          }
+          const rank = { high: 0, normal: 1, low: 2 } as const
+          const ordered = entries.slice().sort(function(a, b) {
+            return rank[entryPriority(a)] - rank[entryPriority(b)] || a.createdAt - b.createdAt
+          })
+          const now = Date.now()
+          const lines = ordered.map(function(entry) {
+            const ageSeconds = Math.max(0, Math.round((now - entry.createdAt) / 1000))
+            return '- ' + entry.msgId + '  from ' + entry.from + '  priority=' + entryPriority(entry) + '  mode=' + (entry.mode ?? 'queue') + '  queued ' + ageSeconds + 's ago'
+          })
+          return { text: 's2s_inbox: ' + ordered.length + ' queued for ' + shortId(target) + ' — hand-over order: high, then normal, then low; arrival order inside one priority.\n' + lines.join('\n') }
+        }
+        if (args.action === 'withdraw') {
+          if (args.msg_id === undefined || args.msg_id.length === 0) return { text: 'withdraw needs a msg_id.' }
+          if (args.session_id === undefined || args.session_id.length === 0) {
+            // The mailbox belongs to the RECIPIENT. Defaulting to the caller made
+            // every withdraw look in the wrong directory, find nothing, and then
+            // promise a hand-over that could not happen.
+            return { text: 'withdraw needs session_id — the mailbox belongs to the RECIPIENT session (the one you sent to), not to you. Pass the same session_id you addressed in s2s_message.' }
+          }
+          const mailboxOwner = args.session_id
+          // The ledger answers first: it is the only surface that knows whether the
+          // message already left the mailbox. Removing the file before asking would
+          // turn "too late" into "nothing was there", and a caller could not tell
+          // the two apart afterwards.
+          if (ledger !== undefined && ledger.isOpen) {
+            const cancelled = await ledger.cancel(args.msg_id, 'withdrawn through s2s_inbox')
+            if (cancelled.outcome === 'not-cancellable') {
+              if (cancelled.status === 'inboxed' || cancelled.status === 'landed' || cancelled.status === 'consumed') {
+                throw new S2sError('[S2S_NOT_RETRACTABLE] ' + args.msg_id + ' is already `' + cancelled.status + '`: it left the mailbox and sits in the target\'s inbox. Taking it back would mean writing into that queue, which this plugin never does — it cannot be withdrawn.', 'S2S_NOT_RETRACTABLE')
+              }
+              // Terminal for another reason (cancelled / dead_letter /
+              // legacy_unverifiable). Saying "it left the mailbox" here would be
+              // false — these rows are exactly the ones whose file is KEPT. It can
+              // no longer be delivered, so removing the file is cleanup, and the
+              // row state is already terminal: nothing is being claimed.
+              const cleaned = await lifecycle.withdrawQueued(mailboxOwner, args.msg_id)
+              return { text: 's2s_inbox: ' + args.msg_id + ' is already terminal (`' + cancelled.status + '`), so it can no longer be delivered' + (cleaned ? '; removed the leftover file from ' + shortId(mailboxOwner) + '\'s mailbox' : '; no leftover file was in ' + shortId(mailboxOwner) + '\'s mailbox') + '. The ledger row is unchanged.' }
+            }
+            if (cancelled.outcome === 'conflict') {
+              return { text: 's2s_inbox: the ledger row for ' + args.msg_id + ' changed while this withdraw ran (concurrent writer), so NOTHING was removed. Retry; the file is still in ' + shortId(mailboxOwner) + '\'s mailbox.' }
+            }
+            if (cancelled.outcome === 'not-found') {
+              // No row to cancel (untracked send, or the ledger was closed at send
+              // time). The file is still the authority for "is it queued".
+              const cleaned = await lifecycle.withdrawQueued(mailboxOwner, args.msg_id)
+              return { text: cleaned
+                ? 'Withdrew ' + args.msg_id + ' from ' + shortId(mailboxOwner) + '\'s mailbox. The ledger has no row for it, so there was nothing to cancel.'
+                : 's2s_inbox: no queued file for ' + args.msg_id + ' in ' + shortId(mailboxOwner) + '\'s mailbox, and no ledger row either — nothing to withdraw.' }
+            }
+            const removed = await lifecycle.withdrawQueued(mailboxOwner, args.msg_id)
+            return { text: removed
+              ? 'Withdrew ' + args.msg_id + ': removed its file from ' + shortId(mailboxOwner) + '\'s mailbox and cancelled its ledger row.'
+              : 'Cancelled the ledger row for ' + args.msg_id + '; there was no file left to remove in ' + shortId(mailboxOwner) + '\'s mailbox (an earlier withdraw may have taken it) — check s2s_status delivery: if it was handed over, the row would not have been cancellable.' }
+          }
+          // Ledger registered but not open: the documented degradation is file-only,
+          // and the receipt must say that the row state was NOT touched.
+          const removed = await lifecycle.withdrawQueued(mailboxOwner, args.msg_id)
+          return { text: removed
+            ? 'Withdrew ' + args.msg_id + ' from ' + shortId(mailboxOwner) + '\'s mailbox. The ledger was not open, so its row state is unchanged — it may still read as queued.'
+            : 's2s_inbox: no queued file for ' + args.msg_id + ' in ' + shortId(mailboxOwner) + '\'s mailbox. The ledger was not open, so nothing could be checked either way.' }
+        }
+        return { text: 'action must be list | withdraw.' }
       },
     }),
   ]

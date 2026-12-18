@@ -29,8 +29,58 @@ export interface MailboxEntry {
    * idle at drain time.
    */
   readonly mode?: 'queue' | 'steer'
+  /**
+   * Sender-chosen priority for the hand-over order.
+   *
+   * Optional for the same reason `mode` is: entries written before this field
+   * existed must keep loading, and `undefined` means `'normal'` — which is what
+   * every one of those entries effectively got, since there was only one order.
+   *
+   * It only ranks work that is still **queued here**. Once a message is handed
+   * to a live agent it lives in the host's inbox, whose order is the host's;
+   * nothing in this module can reorder that.
+   */
+  readonly priority?: 'high' | 'normal' | 'low'
   /** Enqueue epoch ms. */
   readonly createdAt: number
+}
+
+/** Drain order: `high` first, then `normal`, then `low`. */
+const PRIORITY_RANK: Readonly<Record<'high' | 'normal' | 'low', number>> = { high: 0, normal: 1, low: 2 }
+
+/**
+ * The effective priority of an entry.
+ *
+ * Anything that is not one of the three known ranks reads as `normal`, including
+ * a value written by a newer version. Returning the raw field would index
+ * {@link PRIORITY_RANK} to `undefined`, make the comparator return `NaN`, and
+ * silently cancel the "high goes first" guarantee for that pair — the sort would
+ * look fine and be wrong.
+ */
+export function entryPriority(entry: MailboxEntry): 'high' | 'normal' | 'low' {
+  const value = entry.priority
+  return value === 'high' || value === 'low' ? value : 'normal'
+}
+
+/** File naming: `<15-digit createdAt>-<msgId>.json`, so readdir is chronological. */
+const NAME_PREFIX_LENGTH = 15
+const NAME_SUFFIX = '.json'
+
+/**
+ * The exact msgId a mailbox file belongs to, or `undefined` when the name does
+ * not match the scheme.
+ *
+ * `remove()`/`enqueue()` used a substring test (`name.includes('-' + msgId)`)
+ * and that is not an identity check: every msgId is itself `m-<epoch>-<suffix>`,
+ * so withdrawing `abc123` matched `m-1700000000000-abc123` and deleted a
+ * different, still-deliverable message while reporting success. Both call sites
+ * now compare this parsed value exactly.
+ */
+function msgIdOfName(name: string): string | undefined {
+  if (!name.endsWith(NAME_SUFFIX)) return undefined
+  if (name.length <= NAME_PREFIX_LENGTH + NAME_SUFFIX.length + 1) return undefined
+  if (name[NAME_PREFIX_LENGTH] !== '-') return undefined
+  return name.slice(NAME_PREFIX_LENGTH + 1, name.length - NAME_SUFFIX.length)
 }
 
 /** Session ids become path segments; anything else is rejected. */
@@ -63,9 +113,8 @@ export class S2sMailbox {
     // its timestamp prefix was.
     const names = await readdir(dir).catch(() => [] as string[])
     for (const name of names) {
-      if (name.endsWith('.json') && name.includes('-' + entry.msgId + '.json')) {
-        await rm(join(dir, name), { force: true }).catch(() => undefined)
-      }
+      if (msgIdOfName(name) !== entry.msgId) continue
+      await rm(join(dir, name), { force: true }).catch(() => undefined)
     }
     // Name files with a zero-padded epoch prefix so a lexicographic
     // readdir is already chronological, independent of msgId contents.
@@ -98,7 +147,7 @@ export class S2sMailbox {
   ): Promise<MailboxEntry[]> {
     const dir = this.dirFor(sessionId)
     const names = await readdir(dir).catch(() => [] as string[])
-    const entries: MailboxEntry[] = []
+    const taken: MailboxEntry[] = []
     for (const name of names.sort()) {
       if (!name.endsWith('.json')) continue
       const file = join(dir, name)
@@ -113,7 +162,7 @@ export class S2sMailbox {
           }
           if (!take) continue
         }
-        entries.push(entry)
+        taken.push(entry)
         await rm(file, { force: true })
       } catch (error) {
         // A corrupt or vanished entry must not block the rest of the drain,
@@ -122,7 +171,39 @@ export class S2sMailbox {
         console.warn(`s2s mailbox: removed unreadable entry ${name}: ${String(error)}`)
       }
     }
-    return entries
+    // Priority decides the hand-over order, not the enqueue order: a `high`
+    // message queued after a `normal` one must still be handed over first.
+    // Within one priority the chronological order is preserved, so adding the
+    // field cannot reorder anything that was already queued (every legacy entry
+    // ranks `normal`).
+    //
+    // Removal still happens at read time, exactly as before: sorting afterwards
+    // touches only the in-memory result, so this adds no new crash window.
+    taken.sort(function(a, b) {
+      return PRIORITY_RANK[entryPriority(a)] - PRIORITY_RANK[entryPriority(b)] || a.createdAt - b.createdAt
+    })
+    return taken
+  }
+
+  /**
+   * Remove one queued entry by msgId; `true` when a file was actually removed.
+   *
+   * This is the **only** retraction surface in the plugin. A message that was
+   * already handed to a live agent is in the host's inbox and is not reachable
+   * from here — the caller must report that honestly instead of pretending the
+   * withdraw succeeded.
+   */
+  async remove(sessionId: string, msgId: string): Promise<boolean> {
+    const dir = this.dirFor(sessionId)
+    const names = await readdir(dir).catch(() => [] as string[])
+    let removed = false
+    for (const name of names) {
+      // Exact identity, never a substring: see `msgIdOfName`.
+      if (msgIdOfName(name) !== msgId) continue
+      await rm(join(dir, name), { force: true })
+      removed = true
+    }
+    return removed
   }
 
   /** Queued entry count for one session. */
