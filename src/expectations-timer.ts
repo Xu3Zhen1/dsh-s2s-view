@@ -25,6 +25,7 @@
 import { Service, type Context } from '@deepseek-ai/cordis'
 import { notificationText } from './expectations.ts'
 import { batchNotificationText, batchProgress, batchTopic } from './batch.ts'
+import { deriveQuietFacts, eventsOf, quietNotificationText, quietWatchDecision, DEFAULT_QUIET_WINDOW_MS } from './quiet-watch.ts'
 import { S2sBoard } from './board.ts'
 import { homedir } from 'node:os'
 import { join } from 'node:path'
@@ -41,6 +42,12 @@ export interface ExpectationsConfig {
    * pinned clock instead of waiting on wall time (the repo's T24 idiom).
    */
   readonly timerIntervalMs?: number
+  /**
+   * Quiet window for the "stopped without replying" watch (ms). Defaults to
+   * {@link DEFAULT_QUIET_WINDOW_MS}; `0` makes every silent turn eligible, which
+   * is only useful in tests.
+   */
+  readonly quietWindowMs?: number
 }
 
 /** One tick's outcome. Every counter is reported, including the zeros (G9). */
@@ -80,6 +87,8 @@ export class S2sExpectationsService extends Service {
   private lastTickAt: number | undefined
   private lastResult: ExpectationTickResult | undefined
   private readonly timerIntervalMs: number
+  /** Silence threshold for the quiet watch (see src/quiet-watch.ts). */
+  private readonly quietWindowMs: number
 
   /**
    * @param ctx - cordis context.
@@ -88,6 +97,11 @@ export class S2sExpectationsService extends Service {
   constructor(ctx: Context, config: ExpectationsConfig = {}) {
     super(ctx, 's2sExpectations')
     this.timerIntervalMs = config.timerIntervalMs ?? EXPECTATIONS_TICK_MS
+    // ★ Disabled unless a host asks for it (`quietWindowMs: 0` or absent). The
+    // watch introduces a NEW notification kind, and a behaviour change should
+    // arrive because someone enabled it, not because they upgraded. The
+    // recommended value is DEFAULT_QUIET_WINDOW_MS (see the profile patch).
+    this.quietWindowMs = config.quietWindowMs ?? 0
     if (this.timerIntervalMs > 0) {
       this.timer = setInterval(() => { void this.tick() }, this.timerIntervalMs)
       // `unref()` so the timer never keeps a shutdown alive (same idiom as the
@@ -139,6 +153,10 @@ export class S2sExpectationsService extends Service {
         return result
       }
       const swept = await ledger.sweepOverdueExpectations(now, ledger.expectationDeadlineMs)
+      // The quiet watch runs before the overdue sweep's notice loop so a "stopped
+      // without replying" notice can go out on this same tick, long before the
+      // deadline would say "overdue".
+      await this.sweepQuietWatch(ledger, now)
       // ★ Batch deadlines are concluded HERE, not on the owner's next tool call:
       // the whole point of a batch is that the owner is busy, so a conclusion that
       // needed the owner to look would never arrive. `closeBatchIfReady` does the
@@ -199,7 +217,21 @@ export class S2sExpectationsService extends Service {
     // behind it, and the expectation branch would have invented an "OVERDUE" line.
     const batch = record !== undefined || ledger === undefined ? undefined : await ledger.getBatch(task.requestId)
     let text: string
-    if (batch !== undefined && ledger !== undefined) {
+    if (task.notificationId.startsWith('quiet:')) {
+      // A quiet notice must NOT be rendered by the overdue branch: that text says
+      // "OVERDUE", which is a different claim (and one the watch exists to avoid).
+      const derived = record === undefined ? { lastEventAt: undefined, openTurn: false } : await this.quietFacts(record.toSessionId)
+      text = record === undefined
+        ? '[s2s-quiet] notification=' + task.notificationId + ' — see s2s_expectations for this request.'
+        : quietNotificationText(record, {
+          ...derived,
+          requestLanded: true,
+          explicitReplyLanded: false,
+          boardAnswered: false,
+          now: Date.now(),
+          quietMs: this.quietWindowMs,
+        })
+    } else if (batch !== undefined && ledger !== undefined) {
       const authors = await this.batchAuthors(batch.batchId)
       const progress = batchProgress(batch, authors)
       text = batchNotificationText(batch, progress, batch.status === 'complete' ? 'complete' : 'timed-out')
@@ -231,8 +263,74 @@ export class S2sExpectationsService extends Service {
     return new S2sBoard(join(homedir(), '.dsh', 's2s', 'board.json'))
   }
 
+  /**
+   * Conclude "the target stopped and never replied" for each open request.
+   *
+   * Reads the target's log LIVE: the ledger's `sessions` table is registered but
+   * never written anywhere in this repository (checked 2026-12-19), so a projection
+   * read would silently see nothing and the watch would never fire. A missing
+   * reader, a throwing read or an unrecognised shape all degrade to `unreadable`,
+   * which the decision refuses to treat as silence.
+   * @param ledger - the open ledger.
+   * @param now - epoch ms.
+   */
+  private async sweepQuietWatch(ledger: S2sLedger, now: number): Promise<void> {
+    if (this.quietWindowMs <= 0) return
+    const rows = await ledger.queryExpectations({})
+    if (rows.length === 0) return
+    const query = this.ctx.get('sessionQuery') as { readSession?(id: string): Promise<unknown> } | undefined
+    for (const record of rows) {
+      if (record.cancelledAt != null) continue
+      if (record.boardReplyPostId != null) continue
+      // Clock sanity: a row whose request never landed has no watch clock, and one
+      // that landed less than a quiet window ago cannot be judged silent yet.
+      // This also keeps a pinned test clock from concluding on legacy rows.
+      const landedAt = record.requestLandedAt
+      if (landedAt == null || now - landedAt < this.quietWindowMs) continue
+      let events: readonly unknown[] = []
+      try {
+        const snapshot = query?.readSession === undefined ? undefined : await query.readSession(record.toSessionId)
+        events = eventsOf(snapshot)
+      } catch {
+        events = []
+      }
+      const derived = deriveQuietFacts(events)
+      // Landing evidence comes from the expectation row itself: `requestLandedAt`
+      // is written by the same reconcile pass that lands the message, so a second
+      // read of the message row would only add a way for the two to disagree.
+      const requestLanded = record.requestLandedAt != null
+      const replyRow = record.explicitReplyMsgId == null ? undefined : await ledger.get(record.explicitReplyMsgId)
+      const decision = quietWatchDecision(record, {
+        ...derived,
+        requestLanded,
+        explicitReplyLanded: replyRow?.status === 'landed',
+        boardAnswered: false,
+        now,
+        quietMs: this.quietWindowMs,
+      })
+      if (!decision.acting) continue
+      await ledger.recordQuietNotification(record.requestId, record.fromSessionId, now)
+    }
+  }
+
   /** Submission authors for one batch topic; a read failure reads as "none seen". */
   private async batchAuthors(batchId: string): Promise<string[]> {
+    return this.authorsOf(batchId)
+  }
+
+  /** Live quiet facts for one session (used when rendering a quiet notice). */
+  private async quietFacts(sessionId: string): Promise<{ lastEventAt: number | undefined; openTurn: boolean }> {
+    try {
+      const query = this.ctx.get('sessionQuery') as { readSession?(id: string): Promise<unknown> } | undefined
+      const snapshot = query?.readSession === undefined ? undefined : await query.readSession(sessionId)
+      return deriveQuietFacts(eventsOf(snapshot))
+    } catch {
+      return { lastEventAt: undefined, openTurn: false }
+    }
+  }
+
+  /** Board authors for a topic (shared by the batch reader and the watcher). */
+  private async authorsOf(batchId: string): Promise<string[]> {
     try {
       const posts = await this.board().list({ topic: batchTopic(batchId), limit: 100 })
       return posts.map(post => post.author).filter((author): author is string => typeof author === 'string')

@@ -43,6 +43,7 @@ import {
   type BatchProgress,
   type BatchRecord,
 } from './batch.ts'
+import { quietNotificationId } from './quiet-watch.ts'
 import { EXPECTATION_DEADLINE_MS, deadlineFor, notificationIdFor, overdueDecision, type ExpectationRecord, type LinkSource } from './expectations.ts'
 
 /**
@@ -2234,6 +2235,42 @@ export class S2sLedger extends Service {
   /** The notification text a claimed batch owes its owner. */
   batchNotificationBody(batch: BatchRecord, progress: BatchProgress, concluded: 'complete' | 'timed-out'): string {
     return batchNotificationText(batch, progress, concluded)
+  }
+
+  /**
+   * Queue the one quiet notice for a request, idempotently.
+   *
+   * Dedupe is the notification id, not a flag on the expectation: the sweep may
+   * run many times between the conclusion and the delivery, and only the first
+   * may create a row. `already` means "a notice already exists" — never that one
+   * was sent, because sending is the delivery pass's fact, not this one's.
+   * @param requestId - the expectation that went quiet.
+   * @param fromSessionId - its requester (the notice's target).
+   * @param now - epoch ms.
+   * @returns whether a row was created.
+   */
+  async recordQuietNotification(
+    requestId: string,
+    fromSessionId: string,
+    now: number,
+  ): Promise<{ outcome: 'queued' | 'already' }> {
+    return this.serialize(async () => {
+      const table = this.opened().table(NOTIFICATIONS_TABLE)
+      const notificationId = quietNotificationId(requestId)
+      if (table.get(notificationId) !== undefined) return { outcome: 'already' as const }
+      await table.put(notificationId, {
+        notificationId,
+        requestId,
+        fromSessionId,
+        toSessionId: fromSessionId,
+        createdAt: now,
+        dueAt: now,
+        state: 'pending',
+        attempts: 0,
+        revision: 0,
+      } as NotificationRecord)
+      return { outcome: 'queued' as const }
+    })
   }
 
   /**

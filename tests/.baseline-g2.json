@@ -56,6 +56,8 @@
     "tests/mailbox.helpers.spec.ts": 1,
     "tests/mailbox.spec.ts": 9,
     "tests/projection-read.spec.ts": 6,
+    "tests/quiet-watch-wiring.spec.ts": 3,
+    "tests/quiet-watch.spec.ts": 8,
     "tests/reasoning-hygiene.spec.ts": 6,
     "tests/reconcile-cache-observability.spec.ts": 7,
     "tests/reconcile.spec.ts": 19,
@@ -73,5 +75,5 @@
     "tests/window-limits.spec.ts": 5,
     "tests/zombie.spec.ts": 10
   },
-  "total": 763
+  "total": 774
 }
