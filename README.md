@@ -159,3 +159,5 @@ pnpm run build         # G3 · 三份产物,见下
 ## License
 
 MIT。
+
+**rc.4 已实测（2026-12-19，本项目自己的读数）**：`devDependencies` 抬到 `0.3.0-rc.4` 后，`pnpm run typecheck` **0**、`759/759`（70 文件）、`pnpm run build` 三份产物全绿，且 **`lib/index.js` 与 rc.2 下逐字节相同**（`4E658B14 / 380,693 B`）⇒ rc.2 → rc.4 在本包实际使用的类型面上没有变化，**不需要改代码**；peer 区间 `^0.3.0-rc.1` 本来就覆盖它。端到端（G7/G8）在换宿主大版本时仍须重跑。
