@@ -9,7 +9,7 @@ import { defineTool } from '@deepseek-ai/dsh-tools'
 import type { ToolDefinition } from '@deepseek-ai/dsh-tools'
 import type { ContentBlock } from '@deepseek-ai/dsh-llm'
 import type { S2sBroker } from './broker.ts'
-import { normalizeDeliveryMode, S2S_DELIVERY_MODES } from './broker.ts'
+import { normalizeDeliveryMode, REQUIRED_AGENT_CAPABILITIES, S2S_DELIVERY_MODES } from './broker.ts'
 import type { S2sDiscoveryService, S2sResolveResult, S2sSessionInfo } from './discovery.ts'
 import { S2sLifecycleService, type S2sRefusedOutcome } from './lifecycle.ts'
 import { entryPriority } from './mailbox.ts'
@@ -1250,7 +1250,12 @@ if (clamps.length === 0) {
           const current = deps.ctx.get('s2sLifecycle')
           visible = current == null ? 'absent' : current === lifecycle ? 'bound' : 'unbound'
         } catch { /* distinguish lookup failure from absence */ }
-        lines.push(`lifecycle: configured=${deps.lifecycleConfigured ?? 'unknown'} boundAtApply=${lifecycle !== undefined} current=${visible}`)
+          lines.push(`lifecycle: configured=${deps.lifecycleConfigured ?? 'unknown'} boundAtApply=${lifecycle !== undefined} current=${visible}`)
+          // The delivery contract, stated where a version mismatch will be
+          // looked for. These members come from dsh-agent-loop's ReactLoopAgent,
+          // not from dsh-agent's `Agent` (0.3 declares only `id`) — issue #2.
+          lines.push('agent-contract: delivery needs ' + REQUIRED_AGENT_CAPABILITIES.join(' / ')
+            + ' from @deepseek-ai/dsh-agent-loop; a host without them fails with S2S_INCOMPATIBLE_AGENT, not a TypeError.')
         const reports = lifecycle === undefined
           ? []
           : (args.session_id === undefined ? lifecycle.resumeReports_() : [lifecycle.resumeReport(args.session_id)].filter(function(r) { return r !== undefined }))

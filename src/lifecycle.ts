@@ -241,6 +241,10 @@ export class S2sLifecycleService extends Service {
       void this.drain(String(agent.id)).catch((error: unknown) => {
         this.ctx.logger.warn(`s2s lifecycle: drain failed for ${String(agent.id)}: ${String(error)}`)
       })
+      // 0.3 types the listener as returning `Promise<undefined> | undefined`;
+      // a bare `void` body is not assignable. Returning undefined keeps the
+      // drain fire-and-forget (it is awaited nowhere on purpose).
+      return undefined
     })
     this.ctx.effect(() => this.offCreated, 's2sLifecycle.listener')
     // T19 fallback pass. A wake is no longer the only thing that can clear a
@@ -662,7 +666,23 @@ export class S2sLifecycleService extends Service {
     }
     // The Agent's own scope, not the composition scope: the selection is
     // Agent-scoped, and the two are the same object in the host's own call.
-    installModelSelection(scoped.ctx, selection)
+    //
+    // ★ 0.3 changed this function's MEANING, not just its signature: in 0.1/0.2
+    // `installModelSelection(ctx, selection)` installed the selection itself
+    // (that is the "missing preset mount" repair — see above); in 0.3 it takes
+    // only `(agentCtx)` and installs a model-SWITCH NOTICE listener, while the
+    // selection now lives in `AgentModel` over the session's `modelSelection`
+    // projection.
+    //
+    // We therefore keep calling with both arguments and let the host decide: on
+    // 0.3 the extra argument is simply ignored (and the preset layer already
+    // mounted the selection — measured `mounted its recorded preset "ptc"`), on
+    // 0.1/0.2 it is the thing that repairs the missing mount. The cast exists
+    // ONLY because the 0.3 typings dropped the second parameter; dispatching on
+    // `Function#length` was tried and rejected — a `vi.fn()` mock reports 0, so
+    // the shape test misclassified hosts and broke the reset-path tests.
+    const install = installModelSelection as unknown as (ctx: Context, selection?: unknown) => unknown
+    install(scoped.ctx, selection)
   }
 
   /**

@@ -13,6 +13,52 @@ import { S2sError } from './error.ts'
 import { S2S_MESSAGE_SOURCE } from './source.ts'
 
 /**
+ * The loop-side members this plugin delivers through.
+ *
+ * ★ These live on `ReactLoopAgent` (`@deepseek-ai/dsh-agent-loop`), NOT on the
+ * `Agent` interface of `@deepseek-ai/dsh-agent` — whose 0.3 declaration carries
+ * only `id`. The peer declaration now names the loop package for that reason
+ * (issue #2), and this list is the contract it promises: when a host exposes a
+ * different Agent, delivery must fail with a readable compatibility error at the
+ * first call instead of a `TypeError` from deep inside a property read.
+ */
+export const REQUIRED_AGENT_CAPABILITIES = ['followup', 'inject', 'status'] as const
+
+/**
+ * `inbox` is deliberately NOT required: `readPendingInbox` already degrades to
+ * "not reported" when it is missing or an unexpected shape, and a delivery that
+ * cannot count the queue is still a correct delivery. Requiring it would fail
+ * perfectly good hosts (and every stub fixture) over a diagnostic detail.
+ */
+export const OPTIONAL_AGENT_CAPABILITIES = ['inbox'] as const
+
+/**
+ * Which of {@link REQUIRED_AGENT_CAPABILITIES} an agent does not expose.
+ *
+ * Total by construction: a non-object, a throwing getter or a missing member all
+ * report the name rather than throwing, so the caller can turn the result into a
+ * diagnostic. An empty array means the delivery idiom is fully available.
+ * @param agent - the candidate live agent.
+ * @returns names of missing members, in contract order.
+ */
+export function missingAgentCapabilities(agent: unknown): string[] {
+  if (agent === undefined || agent === null || typeof agent !== 'object') return [...REQUIRED_AGENT_CAPABILITIES]
+  const view = agent as Record<string, unknown>
+  const missing: string[] = []
+  for (const name of REQUIRED_AGENT_CAPABILITIES) {
+    try {
+      const value = view[name]
+      // `followup`/`inject` are called; `status` is read as a value; `inbox` may
+      // legitimately be empty but must exist, or the pending counts are fiction.
+      const ok = name === 'followup' || name === 'inject' ? typeof value === 'function' : value !== undefined
+      if (!ok) missing.push(name)
+    } catch {
+      missing.push(name)
+    }
+  }
+  return missing
+}
+/**
  * How a message should be handed to a **busy** target.
  *
  * The distinction is about the SENDER's intent, not the target's state. The old
@@ -139,6 +185,19 @@ export class S2sBroker extends Service {
   deliver(sessionId: string, input: S2sDeliverInput): S2sDeliverOutcome {
     const agent = this.liveAgent(sessionId)
     if (agent === undefined) return { state: 'absent' }
+    // ★ Fail loud and readable, before touching the idiom (issue #2). Without
+    // this, a host whose Agent lacks `followup`/`inject` surfaced as
+    // `TypeError: agent.followup is not a function` — indistinguishable from a
+    // bug in this plugin and impossible to attribute to a version mismatch.
+    const missing = missingAgentCapabilities(agent)
+    if (missing.length > 0) {
+      throw new S2sError(
+        's2s broker: this session\'s Agent exposes no ' + missing.join(' / ')
+        + ' — the delivery idiom comes from @deepseek-ai/dsh-agent-loop (ReactLoopAgent), '
+        + 'not from @deepseek-ai/dsh-agent; the installed host does not match the peer range',
+        'S2S_INCOMPATIBLE_AGENT',
+      )
+    }
     // `msgId` goes in the header so it survives into the target's session log:
     // `source` is a constant (`{kind:'dsh-s2s'}`) and carries no id, so before
     // this the id existed only in this process's Map and a delivery could not

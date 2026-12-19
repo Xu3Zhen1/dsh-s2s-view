@@ -27,7 +27,8 @@ export type S2sErrorCode =
    * reporting both as the same thing would be an overclaim in one direction
    * and a false absence in the other.
    */
-  | 'S2S_NOT_RETRACTABLE'
+| 'S2S_NOT_RETRACTABLE'
+| 'S2S_INCOMPATIBLE_AGENT'
 
 export class S2sError extends HarnessError {
   override readonly code: S2sErrorCode

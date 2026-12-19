@@ -1,6 +1,6 @@
 import { describe, expect, it, vi } from 'vitest'
 import { Context } from '@deepseek-ai/cordis'
-import { normalizeDeliveryMode, S2S_DELIVERY_MODES, S2sBroker } from '../src/broker.ts'
+import { missingAgentCapabilities, normalizeDeliveryMode, REQUIRED_AGENT_CAPABILITIES, S2S_DELIVERY_MODES, S2sBroker } from '../src/broker.ts'
 
 function fakeAgent(status: string) {
   return { id: 's', status, followup: vi.fn(), inject: vi.fn() } as never
@@ -287,4 +287,34 @@ describe('s2s broker', () => {
     expect(source.kind).toBe('dsh-s2s')
   })
 })
+describe('agent capability contract (issue #2)', () => {
+  /**
+   * The delivery idiom (`followup`/`inject`/`status`) comes from
+   * `@deepseek-ai/dsh-agent-loop`'s ReactLoopAgent, not from the `Agent` interface
+   * of `@deepseek-ai/dsh-agent`. When a host exposes something else, the failure
+   * used to surface as `TypeError: agent.followup is not a function` from inside
+   * a property read — indistinguishable from a bug here. The contract turns that
+   * into a named refusal.
+   */
+  it('names the missing members instead of assuming a shape', () => {
+    expect(missingAgentCapabilities(undefined)).toEqual([...REQUIRED_AGENT_CAPABILITIES])
+    expect(missingAgentCapabilities({ id: 's', status: 'idle' })).toEqual(['followup', 'inject'])
+    expect(missingAgentCapabilities({ followup() {}, inject() {}, status: 'idle' })).toEqual([])
+    // `inbox` is optional: delivery still works, only the count goes unreported.
+    expect(missingAgentCapabilities({ followup() {}, inject() {}, status: 'idle' })).not.toContain('inbox')
+  })
 
+  it('refuses delivery with S2S_INCOMPATIBLE_AGENT when the loop members are absent', () => {
+    const ctx = new Context()
+    // A 0.3 `Agent` really is this thin: `id` only.
+    ctx.provide('agents', { get: () => ({ id: 's' }) })
+    const broker = new S2sBroker(ctx as never)
+    expect(() => broker.deliver('s', { msgId: 'm-1', from: 'a', text: 'x' }))
+      .toThrowError(/exposes no followup \/ inject \/ status/)
+    try {
+      broker.deliver('s', { msgId: 'm-2', from: 'a', text: 'x' })
+    } catch (error) {
+      expect((error as { code?: string }).code).toBe('S2S_INCOMPATIBLE_AGENT')
+    }
+  })
+})

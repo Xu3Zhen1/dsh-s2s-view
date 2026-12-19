@@ -4,7 +4,7 @@
     "tests/activity.spec.ts": 9,
     "tests/board-reply.spec.ts": 6,
     "tests/board.spec.ts": 10,
-    "tests/broker.spec.ts": 11,
+    "tests/broker.spec.ts": 13,
     "tests/budget.spec.ts": 13,
     "tests/client.dock.spec.ts": 6,
     "tests/client.stream.spec.ts": 5,
@@ -70,5 +70,5 @@
     "tests/window-limits.spec.ts": 5,
     "tests/zombie.spec.ts": 10
   },
-  "total": 751
+  "total": 753
 }
