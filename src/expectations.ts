@@ -293,6 +293,30 @@ export function linkDecision(input: {
  * @param view - the computed view.
  * @returns printable lines.
  */
+/**
+ * The board half of an expectation, printed so "which answer counts" is explicit.
+ *
+ * Semantics, decided in issue #4: the LATEST board answer wins and the pointer
+ * moves to it, but every earlier answer stays visible with its time — silently
+ * keeping only the last one would hide the fact that a request was answered twice,
+ * and silently switching to "first answer wins" would change behaviour nobody
+ * asked to change.
+ * @param record - the expectation row.
+ * @returns printable lines; empty when no board answer is linked.
+ */
+export function describeBoardHistory(record: ExpectationRecord): readonly string[] {
+  const post = record.boardReplyPostId
+  if (post == null) return []
+  const iso = (at: number | null | undefined): string => (at == null ? 'time unknown' : new Date(at).toISOString())
+  const entries = record.linkHistory.filter(entry => entry.startsWith('board:'))
+  const parsed = entries.map(entry => {
+    const match = /^board:(.+)@(\d+)$/.exec(entry)
+    return match === null ? entry : match[1] + ' at ' + iso(Number(match[2]))
+  })
+  const lines = ['board:       latest answer = ' + post + ' (recorded ' + iso(record.boardReplyAt) + ') — latest wins']
+  if (parsed.length > 0) lines.push('board-history: ' + parsed.length + ' answer(s), oldest first — ' + parsed.join(' | '))
+  return lines
+}
 export function describeExpectation(view: ExpectationView): readonly string[] {
   const lines: string[] = []
   lines.push('request:     ' + view.requestId + '  (msgId=' + view.msgId + ')')

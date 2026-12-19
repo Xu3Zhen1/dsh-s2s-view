@@ -25,7 +25,7 @@ import type { S2sArchiveFilterState, S2sTargetClass } from './discovery.ts'
 import type { S2sLatestOfResult } from './discovery.ts'
 import { readHistory } from './history.ts'
 import { describeSessionActivity, type SessionQueryLike } from './activity.ts'
-import { computeExpectationStatus, describeExpectation, describeNotificationLine, linkDecision } from './expectations.ts'
+import { computeExpectationStatus, describeBoardHistory, describeExpectation, describeNotificationLine, linkDecision } from './expectations.ts'
 import { projectionStatus } from './projection-read.ts'
 import { findSuccessor, normalizeSessionId } from './continuation.ts'
 import { ledgerDiagnostics, readClampedNextAttempts, readDrainRefusalOutcomes, readSelfCheckSkipped, recordFirstS2sToolCall, recordProbe, recordSelfCheckSkipped, recordSelfRefusalCancelFailure } from './ledger-diagnostics.ts'
@@ -1787,6 +1787,9 @@ if (clamps.length === 0) {
           })
           lines.push('')
           for (const line of describeExpectation(view)) lines.push(line)
+          // issue #4: make "which board answer counts" explicit instead of leaving
+          // the latest-wins rule to be inferred from a single msgId.
+          for (const line of describeBoardHistory(record)) lines.push(line)
           // C3: the notification task is the evidence behind "a notice was sent".
           // Shown per record so a delivered notice and a still-pending one differ.
           if (typeof (expectLedger as { queryNotifications?: unknown }).queryNotifications === 'function') {
