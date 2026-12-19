@@ -11,7 +11,7 @@ import type { ContentBlock } from '@deepseek-ai/dsh-llm'
 import type { S2sBroker } from './broker.ts'
 import { normalizeDeliveryMode, REQUIRED_AGENT_CAPABILITIES, S2S_DELIVERY_MODES } from './broker.ts'
 import type { S2sDiscoveryService, S2sResolveResult, S2sSessionInfo } from './discovery.ts'
-import { S2sLifecycleService, type S2sRefusedOutcome } from './lifecycle.ts'
+import { lifecycleBindingVisibility, S2sLifecycleService, type S2sRefusedOutcome } from './lifecycle.ts'
 import { entryPriority } from './mailbox.ts'
 import { S2sBoard, isBoardRefusal } from './board.ts'
 import { homedir } from 'node:os'
@@ -1245,15 +1245,23 @@ if (clamps.length === 0) {
         // Resume reports: the G9 discriminator that used to exist only in the
         // logger. This is the read-back that makes it externally checkable.
         // Diagnostic only: a late service has not received the target-policy hook.
-        let visible = 'lookup-error'
-        try {
-          const current = deps.ctx.get('s2sLifecycle')
-          visible = current == null ? 'absent' : current === lifecycle ? 'bound' : 'unbound'
-        } catch { /* distinguish lookup failure from absence */ }
+          let visible: string = 'lookup-error'
+          try {
+            const current = deps.ctx.get('s2sLifecycle')
+            // ★ Identity is not the test: cordis returns a proxy, so a bound
+            // service compares unequal and used to be reported as `unbound` on a
+            // perfectly healthy host (issue #3, reproduced across four restarts).
+            // `unknown` is the honest reading when the binding cannot be proven —
+            // never `unbound`, which asserts something we did not observe.
+            visible = lifecycleBindingVisibility(current, lifecycle)
+          } catch { /* distinguish lookup failure from absence */ }
           lines.push(`lifecycle: configured=${deps.lifecycleConfigured ?? 'unknown'} boundAtApply=${lifecycle !== undefined} current=${visible}`)
           // The delivery contract, stated where a version mismatch will be
           // looked for. These members come from dsh-agent-loop's ReactLoopAgent,
           // not from dsh-agent's `Agent` (0.3 declares only `id`) — issue #2.
+          if (visible === 'unknown') {
+            lines.push('lifecycle-binding: the lookup returned a service that is not provably this instance, so the binding is UNOBSERVABLE. This is not a failure: wakes, drains and delivery all report separately (see `resumes:` below), and `boundAtApply` still records whether apply got an instance.')
+          }
           lines.push('agent-contract: delivery needs ' + REQUIRED_AGENT_CAPABILITIES.join(' / ')
             + ' from @deepseek-ai/dsh-agent-loop; a host without them fails with S2S_INCOMPATIBLE_AGENT, not a TypeError.')
         const reports = lifecycle === undefined

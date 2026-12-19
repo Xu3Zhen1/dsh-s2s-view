@@ -148,12 +148,18 @@ describe('s2s_status (T10)', () => {
     expect(out.text).toContain('lifecycle not configured')
   })
 
-  it('reports a late service without authorizing an unbound wake', async () => {
+  it('reports a late service as unobservable — never as unbound — and still refuses the wake', async () => {
     const { ctx, by } = await harness({ lifecycleConfigured: true })
     ctx.provide('s2sLifecycle', {} as never)
     const exec = { agent: { id: 'sess-a' } }
     const out = await by('s2s_status').execute({}, exec)
-    expect(out.text).toContain('configured=true boundAtApply=false current=unbound')
+    // issue #3: `boundAtApply=false` means apply got no instance, so nothing about
+    // the binding is observable. The old text said `unbound`, which asserted a
+    // state this code cannot see (and was wrong on healthy hosts, where the
+    // lookup returns a cordis proxy that compares unequal to the instance).
+    expect(out.text).toContain('configured=true boundAtApply=false current=unknown')
+    expect(out.text).toContain('UNOBSERVABLE')
+    expect(out.text).not.toContain('current=unbound')
     expect(out.text).not.toContain('lifecycle not configured')
     expect((await by('s2s_resume').execute({ name: 'a', text: 'test' }, exec)).text).toContain('not bound')
   })

@@ -47,6 +47,7 @@
     "tests/lifecycle-recovery.spec.ts": 3,
     "tests/lifecycle-retry.spec.ts": 8,
     "tests/lifecycle-root.spec.ts": 4,
+    "tests/lifecycle.binding.spec.ts": 4,
     "tests/lifecycle.model.spec.ts": 17,
     "tests/lifecycle.spec.ts": 9,
     "tests/lineage.spec.ts": 13,
@@ -70,5 +71,5 @@
     "tests/window-limits.spec.ts": 5,
     "tests/zombie.spec.ts": 10
   },
-  "total": 753
+  "total": 757
 }

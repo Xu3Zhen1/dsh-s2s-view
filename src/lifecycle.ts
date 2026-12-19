@@ -21,6 +21,43 @@ import { LEDGER_LIMITS } from './ledger-schema.ts'
 import { S2S_MESSAGE_SOURCE } from './source.ts'
 import { S2sMailbox, type MailboxEntry } from './mailbox.ts'
 
+/**
+ * Marks every lifecycle instance with a value only that instance carries.
+ *
+ * ★ Object identity is NOT a usable binding test here: cordis hands `ctx.get()`
+ * back through a proxy, so `current === instance` is false for a perfectly bound
+ * service (measured: `inst === ctx.get('s2sLifecycle')` → false, while a marker
+ * read off both sides matched). Reading this marker through the proxy is what
+ * makes "is the registered service *this* one" answerable, and that is why
+ * `s2s_status` used to print `current=unbound` on a healthy host (issue #3).
+ */
+export const LIFECYCLE_INSTANCE_MARK = Symbol.for('dsh-s2s.lifecycle.instance')
+
+/**
+ * The binding reading for one lookup, without asserting a state it cannot observe.
+ *
+ * - `bound` — the registered service carries this instance's marker;
+ * - `absent` — nothing is registered under the name;
+ * - `unknown` — something is registered that is not provably this instance, or the
+ *   marker could not be read. Deliberately NOT `unbound`: "we could not prove it"
+ *   must never be rendered as "it is not bound" (issue #3).
+ * @param current - what `ctx.get('s2sLifecycle')` returned.
+ * @param self - this plugin's own lifecycle instance, if it has one.
+ */
+export function lifecycleBindingVisibility(current: unknown, self: unknown): 'absent' | 'bound' | 'unknown' {
+  if (current === undefined || current === null) return 'absent'
+  if (self === undefined || self === null) return 'unknown'
+  if (current === self) return 'bound'
+  try {
+    const mine = (self as Record<PropertyKey, unknown>)[LIFECYCLE_INSTANCE_MARK]
+    const theirs = (current as Record<PropertyKey, unknown>)[LIFECYCLE_INSTANCE_MARK]
+    return mine !== undefined && mine === theirs ? 'bound' : 'unknown'
+  } catch {
+    // A proxy that refuses the read tells us nothing about the binding.
+    return 'unknown'
+  }
+}
+
 /** Lifecycle knobs. */
 export interface LifecycleConfig {
   /** Master switch; the entry plugin only mounts the service when set. */
@@ -233,6 +270,9 @@ export class S2sLifecycleService extends Service {
 
   constructor(ctx: Context, config: LifecycleConfig = {}) {
     super(ctx, 's2sLifecycle')
+    // Unique per instance; read back through cordis's service proxy to answer
+    // "is the registered s2sLifecycle this one" (see LIFECYCLE_INSTANCE_MARK).
+    Object.defineProperty(this, LIFECYCLE_INSTANCE_MARK, { value: Symbol('s2sLifecycle#instance'), enumerable: false })
     this.config = config
     this.mailbox = new S2sMailbox(config.mailboxDir)
     // A wake can also arrive because someone manually reopened the session;
