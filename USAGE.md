@@ -227,3 +227,36 @@ s2s_expectations {request_id:"req-..."}
 
 `peerDependencies` 的三段区间 `^0.1.0-rc.6 || ^0.2.0-rc.1 || ^0.3.0-rc.1` **同时覆盖 0.3.0-rc.1 与 0.3.0-rc.2**:
 这两个版本之间, 六个 peer 包只有 `package.json`/README/注释差异(`dsh-tools` 一条注释、`dsh-session-projection` 两条注释、`dsh-agent-loop` 只改了被废弃的 `agents` 配置项)。**0.4.0-rc.1 不在区间内**; 该区间会顺带放过 `0.3.0-rc.4`, 而 rc.4 没有 G7/G8 记录 —— 升到 rc.4 时须重跑端到端。
+## 11. 批次收集(`s2s_batch`,对应 issue #5)
+
+**要解决的问题不是"消息太多",而是"每条消息各自唤醒一次"**：N 条入站 = N 个排队轮次，正文 0 字也各付一次模型调用（#5 实测 4 条 → 4 次调用）；而 `s2s_expectations` 是**逐请求**的，8 个成员就是 8 个等待、8 次超时通知，没有任何机制能合并。
+
+```text
+# 负责人：开一批
+s2s_batch {action:"open", key:"build-42", members:"session-a,session-b", timeout_seconds:3600}
+  → batch-xxx — 2 member(s), deadline …
+
+# 成员：交结果（不发消息、不唤醒任何人）
+s2s_batch {action:"submit", batch_id:"batch-xxx", text:"构建通过，日志见 …"}
+  → stored. Still waiting on 1 member(s). No message was sent …
+
+# 负责人：查（读到也会结算已超时的批次）
+s2s_batch {action:"status", batch_id:"batch-xxx"}
+```
+
+### 11.1 四条硬规则
+
+1. **`submit` 不发消息**——结果落在板话题 `batch:<id>`；一批只发**一条**通知。这条是整套设计的意义所在。
+2. **通知靠原子领取，不靠"收齐就发"**——`claimedAt` 在账本串行链里 CAS；两个成员同时交齐、或巡检重放，都只会产生一行通知。
+3. **迟交只留档、不改结论**——超时后的提交写入板（可读），但批次的 `status`/`missing` 不再变化。
+4. **不承诺 exactly-once**——账本与宿主不是一个事务；通知与期望通知共用同一条 at-least-once 通道（可能重复，不会静默丢）。
+
+### 11.2 读面口径
+
+- `collected 7/8` 表示**已存储且可读**，**不表示负责人已审阅**（I1）。
+- `missing` 列出未交成员；非成员提交会单列在 `non-members:`（**不计入**，也不静默丢弃）。
+- 同一 `(owner, key)` 重开同名单 → 复用；名单不同 → **拒绝**（否则会往调用方已改变的名册里收集）；已结算的批次不复用，新一轮是新批次。
+
+### 11.3 到期结算在哪发生
+
+在**已有的 30s 巡检**里（`expectations-timer.ts`）：只处理已过 `deadlineAt` 且未领取的批次，因此常规 tick 不产生额外 I/O。**不依赖负责人来读**——批次的存在前提就是负责人在忙。

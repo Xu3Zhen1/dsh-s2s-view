@@ -18,6 +18,7 @@
 import { z } from 'zod'
 import { defineDomain, domainTable } from '@deepseek-ai/dsh-storage-domain'
 import { expectationRecordSchema, type ExpectationRecord } from './expectations.ts'
+import { BATCHES_TABLE, batchRecordSchema, type BatchRecord } from './batch.ts'
 
 /** Domain name; also the backend unit name. Must match the storage `UNIT_NAME_RE`. */
 export const LEDGER_DOMAIN = 's2s'
@@ -320,6 +321,7 @@ export const ledgerDomain = defineDomain({
     [SESSIONS_TABLE]: domainTable<string, SessionRecord>(sessionRecordSchema),
     [EXPECTATIONS_TABLE]: domainTable<string, ExpectationRecord>(expectationRecordSchema),
     [NOTIFICATIONS_TABLE]: domainTable<string, NotificationRecord>(notificationRecordSchema),
+    [BATCHES_TABLE]: domainTable<string, BatchRecord>(batchRecordSchema),
   },
 })
 
@@ -329,4 +331,5 @@ export type LedgerTables = {
   readonly sessions: SessionRecord
   readonly expectations: ExpectationRecord
   readonly notifications: NotificationRecord
+  readonly batches: BatchRecord
 }

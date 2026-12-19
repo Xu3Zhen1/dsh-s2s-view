@@ -33,6 +33,16 @@ import {
   type MessageStatus,
   type NotificationRecord,
 } from './ledger-schema.ts'
+import {
+  BATCHES_TABLE,
+  batchNotificationId,
+  batchNotificationText,
+  batchProgress,
+  batchReadiness,
+  DEFAULT_BATCH_TIMEOUT_MS,
+  type BatchProgress,
+  type BatchRecord,
+} from './batch.ts'
 import { EXPECTATION_DEADLINE_MS, deadlineFor, notificationIdFor, overdueDecision, type ExpectationRecord, type LinkSource } from './expectations.ts'
 
 /**
@@ -2094,6 +2104,136 @@ export class S2sLedger extends Service {
       await table.put(requestId, next)
       return { outcome: 'linked' as const }
     })
+  }
+
+  /**
+   * Open a batch, or return the one this (owner, key) already owns.
+   *
+   * Re-running `open` with the same owner, key and members is a retry and reuses
+   * the existing open batch; the same pair with a DIFFERENT member list is a
+   * conflict, because silently reusing it would collect into a batch whose spec
+   * the caller has changed. A concluded batch is never reused: a new round of the
+   * same task is a new batch.
+   * @param input - batch specification.
+   * @returns created/reused batch, or a conflict.
+   */
+  async openBatch(input: {
+    ownerSessionId: string
+    key: string
+    members: readonly string[]
+    timeoutMs?: number
+    title?: string
+    now: number
+  }): Promise<{ outcome: 'created' | 'reused' | 'conflict'; batch?: BatchRecord }> {
+    return this.serialize(async () => {
+      const table = this.opened().table(BATCHES_TABLE)
+      for (const [, row] of [...table.entries()]) {
+        if (row.ownerSessionId !== input.ownerSessionId || row.key !== input.key || row.status !== 'open') continue
+        const sameMembers = row.members.length === input.members.length
+          && row.members.every((member, at) => member === input.members[at])
+        return sameMembers
+          ? { outcome: 'reused' as const, batch: row }
+          : { outcome: 'conflict' as const }
+      }
+      const batchId = 'batch-' + input.now.toString(36) + '-' + Math.random().toString(36).slice(2, 8)
+      const row: BatchRecord = {
+        batchId,
+        key: input.key,
+        ownerSessionId: input.ownerSessionId,
+        members: [...input.members],
+        createdAt: input.now,
+        deadlineAt: input.now + (input.timeoutMs ?? DEFAULT_BATCH_TIMEOUT_MS),
+        title: input.title ?? null,
+        status: 'open',
+        claimedAt: null,
+        closedAt: null,
+        missing: [],
+        revision: 0,
+      }
+      await table.put(batchId, row)
+      return { outcome: 'created' as const, batch: row }
+    })
+  }
+
+  /** One batch by id. */
+  async getBatch(batchId: string): Promise<BatchRecord | undefined> {
+    return this.opened().table(BATCHES_TABLE).get(batchId)
+  }
+
+  /** Open batches, oldest first; optionally only this owner's. */
+  async listBatches(ownerSessionId?: string): Promise<BatchRecord[]> {
+    const rows: BatchRecord[] = []
+    for (const [, row] of [...this.opened().table(BATCHES_TABLE).entries()]) {
+      if (ownerSessionId !== undefined && row.ownerSessionId !== ownerSessionId) continue
+      rows.push(row)
+    }
+    return rows.sort((a, b) => a.createdAt - b.createdAt)
+  }
+
+  /**
+   * Conclude a batch if it is ready, claiming its single notification.
+   *
+   * The claim is a CAS on `claimedAt` inside the ledger's serialization chain, so
+   * concurrent submitters and a replayed sweep cannot both earn it. A `not-ready`
+   * verdict carries the current missing list, so a caller can report progress
+   * without concluding anything.
+   * @param batchId - batch to judge.
+   * @param authors - submission authors seen on the batch topic.
+   * @param now - epoch ms.
+   * @returns the outcome; `claimed` carries the concluded row.
+   */
+  async closeBatchIfReady(
+    batchId: string,
+    authors: readonly string[],
+    now: number,
+  ): Promise<
+    | { outcome: 'not-found' }
+    | { outcome: 'already-closed'; batch: BatchRecord }
+    | { outcome: 'not-ready'; missing: readonly string[] }
+    | { outcome: 'claimed'; batch: BatchRecord; progress: BatchProgress; concluded: 'complete' | 'timed-out' }
+  > {
+    return this.serialize(async () => {
+      const table = this.opened().table(BATCHES_TABLE)
+      const row = table.get(batchId)
+      if (row === undefined) return { outcome: 'not-found' as const }
+      if (row.status !== 'open' || row.claimedAt != null) return { outcome: 'already-closed' as const, batch: row }
+      const progress = batchProgress(row, authors)
+      const readiness = batchReadiness(row, progress, now)
+      if (!readiness.ready) return { outcome: 'not-ready' as const, missing: progress.missing }
+      const next: BatchRecord = {
+        ...row,
+        status: readiness.concludeAs,
+        claimedAt: now,
+        closedAt: now,
+        missing: [...readiness.missing],
+        revision: (row.revision ?? 0) + 1,
+      }
+      await table.put(batchId, next)
+      // The notification row is the SAME channel the expectation notices use, so
+      // delivery keeps its at-least-once window and its restart behaviour instead
+      // of growing a second, weaker path.
+      const notifTable = this.opened().table(NOTIFICATIONS_TABLE)
+      const notificationId = batchNotificationId(batchId)
+      if (notifTable.get(notificationId) === undefined) {
+        await notifTable.put(notificationId, {
+          notificationId,
+          requestId: batchId,
+          fromSessionId: row.ownerSessionId,
+          toSessionId: row.ownerSessionId,
+          createdAt: now,
+          dueAt: now,
+          state: 'pending',
+          attempts: 0,
+          revision: 0,
+        } as NotificationRecord)
+      }
+      return { outcome: 'claimed' as const, batch: next, progress, concluded: readiness.concludeAs }
+    })
+  }
+
+  /** The notification text a claimed batch owes its owner. */
+  batchNotificationBody(batch: BatchRecord, progress: BatchProgress, concluded: 'complete' | 'timed-out'): string {
+    return batchNotificationText(batch, progress, concluded)
   }
 
   /**

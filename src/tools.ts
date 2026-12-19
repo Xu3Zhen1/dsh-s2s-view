@@ -14,6 +14,7 @@ import type { S2sDiscoveryService, S2sResolveResult, S2sSessionInfo } from './di
 import { lifecycleBindingVisibility, S2sLifecycleService, type S2sRefusedOutcome } from './lifecycle.ts'
 import { entryPriority } from './mailbox.ts'
 import { S2sBoard, isBoardRefusal } from './board.ts'
+import { batchProgress, batchReadiness, batchTopic, MAX_BATCH_MEMBERS } from './batch.ts'
 import { homedir } from 'node:os'
 import { join } from 'node:path'
 import type { S2sBudget, S2sThreadEntry } from './budget.ts'
@@ -2081,6 +2082,107 @@ if (clamps.length === 0) {
           return { text: 'Closed ' + args.post_id + ' (archived, not deleted).' }
         }
         return { text: 'action must be post | list | read | close.' }
+      },
+    }),
+    defineTool({
+      name: 's2s_batch',
+      description: 'Collect N results from N sessions and wake the owner ONCE (issue #5). `open` registers the expected members and a deadline; `submit` stores a result on the board topic `batch:<id>` WITHOUT sending any message; `status` reads progress and concludes a batch whose deadline has passed. Concluding atomically claims one notification and queues it through the same at-least-once channel as expectation notices. This exists because N delivered messages are N separate model turns: the transport cannot merge them, so collection has to happen before delivery. `collected` means stored and readable, never that the work was reviewed.',
+      parameters: {
+        action: { type: 'string', required: true, description: 'open | submit | status' },
+        key: { type: 'string', description: 'open: your own task key. (owner, key) identifies the collection, so a retry reuses it.' },
+        members: { type: 'string', description: 'open: comma-separated real session ids expected to submit.' },
+        timeout_seconds: { type: 'number', description: 'open: collection window (default 3600).' },
+        title: { type: 'string', description: 'open: optional short title shown in the notification.' },
+        batch_id: { type: 'string', description: 'submit/status: the batch to write to or read.' },
+        text: { type: 'string', description: 'submit: the result body (stored as a board post, not sent as a message).' },
+        path: { type: 'string', description: 'Optional board file path (default ~/.dsh/s2s/board.json).' },
+      },
+      output: OUTPUT,
+      execute: async function(args, exec) {
+        if (ledger === undefined || !ledger.isOpen) return { text: 's2s_batch: the ledger is not open, so a batch has nowhere durable to live.' }
+        const boardPath = args.path !== undefined && args.path.length > 0 ? args.path : join(homedir(), '.dsh', 's2s', 'board.json')
+        const board = new S2sBoard(boardPath)
+        const me = exec.agent?.id === undefined ? undefined : String(exec.agent.id)
+        if (args.action === 'open') {
+          if (me === undefined) return { text: 'open needs a calling session.' }
+          if (args.key === undefined || args.members === undefined) return { text: 'open needs key and members.' }
+          const members = args.members.split(',').map(function(part) { return part.trim() }).filter(function(part) { return part.length > 0 })
+          if (members.length === 0) return { text: 'open needs at least one member.' }
+          if (members.length > MAX_BATCH_MEMBERS) return { text: 'open refused: at most ' + MAX_BATCH_MEMBERS + ' members.' }
+          const opened = await ledger.openBatch({
+            ownerSessionId: me,
+            key: args.key,
+            members,
+            ...(args.timeout_seconds === undefined ? {} : { timeoutMs: Math.max(1, args.timeout_seconds) * 1000 }),
+            ...(args.title === undefined ? {} : { title: args.title }),
+            now: Date.now(),
+          })
+          if (opened.outcome === 'conflict') return { text: 's2s_batch: refused — an open batch already uses key "' + args.key + '" with a DIFFERENT member list. Close it or use another key.' }
+          const batch = opened.batch!
+          return { text: 's2s_batch: ' + opened.outcome + ' ' + batch.batchId + ' — ' + batch.members.length + ' member(s), deadline ' + new Date(batch.deadlineAt).toISOString() + '.\nTell each member to submit with s2s_batch {action:"submit", batch_id:"' + batch.batchId + '", text:"…"}; they do NOT need to message you back.' }
+        }
+        if (args.batch_id === undefined) return { text: args.action + ' needs batch_id.' }
+        const batch = await ledger.getBatch(args.batch_id)
+        if (batch === undefined) return { text: 's2s_batch: no batch ' + args.batch_id + '.' }
+        if (args.action === 'submit') {
+          if (me === undefined) return { text: 'submit needs a calling session.' }
+          if (args.text === undefined) return { text: 'submit needs text.' }
+          if (!batch.members.includes(me)) return { text: 's2s_batch: refused — this session is not a member of ' + batch.batchId + '.' }
+          const existing = await board.list({ topic: batchTopic(batch.batchId), limit: 100 })
+          const mine = existing.filter(function(post) { return post.author === me })
+          if (mine.length > 0) {
+            const same = mine.some(function(post) { return post.content === args.text })
+            return { text: same
+              ? 's2s_batch: already submitted (identical text) — nothing new stored.'
+              : 's2s_batch: refused — you already submitted different text to this batch; a second, different result would make "collected" ambiguous. Ask the owner to open a new batch.' }
+          }
+          if (batch.status !== 'open') {
+            const posted = await board.post({ topic: batchTopic(batch.batchId), content: args.text, author: me })
+            if (isBoardRefusal(posted)) return { text: 's2s_batch: submit refused (' + posted.reason + ').' }
+            return { text: 's2s_batch: the batch already closed (' + batch.status + '); your result is stored on ' + batchTopic(batch.batchId) + ' as late evidence and does NOT change the conclusion.' }
+          }
+          const posted = await board.post({ topic: batchTopic(batch.batchId), content: args.text, author: me })
+          if (isBoardRefusal(posted)) return { text: 's2s_batch: submit refused (' + posted.reason + ').' }
+          const authors = (await board.list({ topic: batchTopic(batch.batchId), limit: 100 }))
+            .map(function(post) { return post.author })
+            .filter(function(author): author is string { return typeof author === 'string' })
+          const closed = await ledger.closeBatchIfReady(batch.batchId, authors, Date.now())
+          if (closed.outcome === 'claimed') {
+            return { text: 's2s_batch: stored. That was the last member — the batch is ' + closed.concluded + ' and ONE notification is queued for the owner (delivery is at-least-once; a repeat is possible, a silent drop is not).' }
+          }
+          if (closed.outcome === 'not-ready') {
+            return { text: 's2s_batch: stored. Still waiting on ' + closed.missing.length + ' member(s). No message was sent — the owner is woken once when the batch closes.' }
+          }
+          return { text: 's2s_batch: stored. ' + closed.outcome + '.' }
+        }
+        if (args.action === 'status') {
+          const authors = (await board.list({ topic: batchTopic(batch.batchId), limit: 100 }))
+            .map(function(post) { return post.author })
+            .filter(function(author): author is string { return typeof author === 'string' })
+          // A read also concludes a timed-out batch: the owner is the one asking,
+          // and the claim is atomic, so this cannot double-notify.
+          const closed = batch.status === 'open'
+            ? await ledger.closeBatchIfReady(batch.batchId, authors, Date.now())
+            : { outcome: 'already-closed' as const, batch }
+          const current = 'batch' in closed ? closed.batch : batch
+          const progress = batchProgress(current, authors)
+          const lines = [
+            'batch:       ' + current.batchId + (current.title === undefined || current.title === null ? '' : ' "' + current.title + '"'),
+            'owner:       ' + current.ownerSessionId,
+            'status:      ' + current.status + (current.claimedAt == null ? '' : ' (notification claimed ' + new Date(current.claimedAt).toISOString() + ')'),
+            'deadline:    ' + new Date(current.deadlineAt).toISOString(),
+            'collected:   ' + progress.submitted.length + '/' + current.members.length + ' — ' + progress.submitted.join(', '),
+            'missing:     ' + (progress.missing.length === 0 ? 'none' : progress.missing.join(', ')),
+          ]
+          if (progress.strangers.length > 0) lines.push('non-members: ' + progress.strangers.join(', ') + ' (their posts are NOT counted)')
+          const readiness = batchReadiness(current, progress, Date.now())
+          lines.push('next:        ' + (readiness.ready
+            ? 'ready to conclude as ' + readiness.concludeAs + (current.claimedAt == null ? ' — will claim on this read' : ' — already claimed')
+            : 'still collecting'))
+          lines.push('note:        `collected` means stored and readable, not reviewed.')
+          return { text: lines.join('\n') }
+        }
+        return { text: 'action must be open | submit | status.' }
       },
     }),
   ]

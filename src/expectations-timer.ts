@@ -24,6 +24,10 @@
 
 import { Service, type Context } from '@deepseek-ai/cordis'
 import { notificationText } from './expectations.ts'
+import { batchNotificationText, batchProgress, batchTopic } from './batch.ts'
+import { S2sBoard } from './board.ts'
+import { homedir } from 'node:os'
+import { join } from 'node:path'
 import type { S2sLedger } from './ledger.ts'
 import type { NotificationRecord } from './ledger-schema.ts'
 
@@ -135,6 +139,12 @@ export class S2sExpectationsService extends Service {
         return result
       }
       const swept = await ledger.sweepOverdueExpectations(now, ledger.expectationDeadlineMs)
+      // ★ Batch deadlines are concluded HERE, not on the owner's next tool call:
+      // the whole point of a batch is that the owner is busy, so a conclusion that
+      // needed the owner to look would never arrive. `closeBatchIfReady` does the
+      // atomic claim, and the notification row it inserts is picked up by the
+      // pending-notifications loop below — same channel, same at-least-once window.
+      await this.sweepBatches(ledger, now)
       let delivered = 0
       let failed = 0
       for (const task of await ledger.pendingNotifications()) {
@@ -184,9 +194,20 @@ export class S2sExpectationsService extends Service {
   private async deliver(task: NotificationRecord): Promise<string | undefined> {
     const ledger = this.ledger()
     const record = ledger === undefined ? undefined : await ledger.getExpectation(task.requestId)
-    const text = record === undefined
-      ? '[s2s-expect] requestId=' + task.requestId + ' — this request is OVERDUE and needs no action.'
-      : notificationText(record, task.dueAt)
+    // A batch notification rides this same channel (issue #5): one notice for N
+    // results, so its text comes from the batch row — there is no expectation
+    // behind it, and the expectation branch would have invented an "OVERDUE" line.
+    const batch = record !== undefined || ledger === undefined ? undefined : await ledger.getBatch(task.requestId)
+    let text: string
+    if (batch !== undefined && ledger !== undefined) {
+      const authors = await this.batchAuthors(batch.batchId)
+      const progress = batchProgress(batch, authors)
+      text = batchNotificationText(batch, progress, batch.status === 'complete' ? 'complete' : 'timed-out')
+    } else {
+      text = record === undefined
+        ? '[s2s-expect] requestId=' + task.requestId + ' — this request is OVERDUE and needs no action.'
+        : notificationText(record, task.dueAt)
+    }
     const msgId = task.notificationId
     const from = 'dsh-s2s'
     const broker = this.ctx.get('s2sBroker') as { deliver?: (sessionId: string, input: { from: string; text: string; msgId: string; replyTo?: string }) => { state?: string } } | undefined
@@ -203,6 +224,43 @@ export class S2sExpectationsService extends Service {
       }
     }
     return this.queue(task, from, text, msgId)
+  }
+
+  /** The board holding batch submissions (same default the tools use). */
+  private board(): S2sBoard {
+    return new S2sBoard(join(homedir(), '.dsh', 's2s', 'board.json'))
+  }
+
+  /** Submission authors for one batch topic; a read failure reads as "none seen". */
+  private async batchAuthors(batchId: string): Promise<string[]> {
+    try {
+      const posts = await this.board().list({ topic: batchTopic(batchId), limit: 100 })
+      return posts.map(post => post.author).filter((author): author is string => typeof author === 'string')
+    } catch {
+      return []
+    }
+  }
+
+  /**
+   * Conclude every open batch whose deadline has passed.
+   *
+   * Only past-deadline batches are touched, so the common tick does no extra I/O.
+   * A batch that is already closed or claimed is skipped before any read — the
+   * claim itself is atomic, this is just to avoid pointless work.
+   * @param ledger - the open ledger.
+   * @param now - epoch ms.
+   */
+  private async sweepBatches(ledger: S2sLedger, now: number): Promise<void> {
+    for (const batch of await ledger.listBatches()) {
+      if (batch.status !== 'open' || batch.claimedAt != null || now < batch.deadlineAt) continue
+      try {
+        await ledger.closeBatchIfReady(batch.batchId, await this.batchAuthors(batch.batchId), now)
+      } catch {
+        // A failed conclusion is retried next tick; the notification row exists
+        // only once the claim succeeded, so nothing is duplicated by retrying.
+        continue
+      }
+    }
   }
 
   /** Queue into the dormant mailbox. */

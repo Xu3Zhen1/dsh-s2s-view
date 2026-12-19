@@ -7,7 +7,7 @@ import { join } from 'node:path'
 import { apply as toolsApply } from '../src/tools.ts'
 
 describe('s2s tools', () => {
-  it('registers the 12-tool family and disposes on teardown', async () => {
+  it('registers the 13-tool family and disposes on teardown', async () => {
     const ctx = new Context()
     const registered: Array<{ name: string }> = []
     let disposer: () => void = () => {}
@@ -27,7 +27,7 @@ describe('s2s tools', () => {
     // The stub discovery above deliberately lacks `resolveLatestOf`: registration
     // must not depend on any service METHOD existing, only on the service being
     // present. That is why `s2s_latest` still registers here.
-    expect(registered.map(t => t.name)).toEqual(['s2s_peers', 's2s_sessions', 's2s_latest', 's2s_message', 's2s_resume', 's2s_status', 's2s_expectations', 's2s_reconcile', 's2s_history', 's2s_schedule', 's2s_inbox', 's2s_board'])
+    expect(registered.map(t => t.name)).toEqual(['s2s_peers', 's2s_sessions', 's2s_latest', 's2s_message', 's2s_resume', 's2s_status', 's2s_expectations', 's2s_reconcile', 's2s_history', 's2s_schedule', 's2s_inbox', 's2s_board', 's2s_batch'])
     await ctx.fiber.dispose()
     expect(disposer).toHaveBeenCalled()
   })
