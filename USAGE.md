@@ -223,10 +223,10 @@ s2s_expectations {request_id:"req-..."}
 - 关闭条件是 `boardReplyPostId` 存在, **不需要**"回信落进本会话日志"这一步 —— 台账条目本身就是双方可读的产物, 与"猜哪条 assistant 消息是答复"是两件事。
 - 迟到的黑板答复**保留 `overdueAt`**, 显示为 `board(late)`; 已 `cancelled` 的请求不会因为黑板答复而复活。
 
-### 10.2 宿主兼容(0.3.0-rc.1)
+### 10.2 宿主兼容(0.3.0-rc.1 → rc.5)
 
-`peerDependencies` 的三段区间 `^0.1.0-rc.6 || ^0.2.0-rc.1 || ^0.3.0-rc.1` **同时覆盖 0.3.0-rc.1 与 0.3.0-rc.2**:
-这两个版本之间, 六个 peer 包只有 `package.json`/README/注释差异(`dsh-tools` 一条注释、`dsh-session-projection` 两条注释、`dsh-agent-loop` 只改了被废弃的 `agents` 配置项)。**0.4.0-rc.1 不在区间内**; 该区间会顺带放过 `0.3.0-rc.4`, 而 rc.4 没有 G7/G8 记录 —— 升到 rc.4 时须重跑端到端。
+`peerDependencies` 的三段区间 `^0.1.0-rc.6 || ^0.2.0-rc.1 || ^0.3.0-rc.1` **覆盖 0.3.0-rc.1 到 rc.5**:
+rc.1↔rc.2 之间, 六个 peer 包只有 `package.json`/README/注释差异(`dsh-tools` 一条注释、`dsh-session-projection` 两条注释、`dsh-agent-loop` 只改了被废弃的 `agents` 配置项)。**0.4.0-rc.1 不在区间内**; 区间本身表达不了"只接受测过的版本", 所以 rc.4 与 rc.5 都是单独重跑门禁取证的: 两档的 `lib/index.js` 都与上一档**逐字节相同**(rc.4 `4E658B14/380,693`; rc.5 `36E192C8/409,458`) ⇒ 我们用到的那部分类型面没变。**端到端(G7/G8)在换宿主大版本时仍须重跑**。
 ## 11. 批次收集(`s2s_batch`,对应 issue #5)
 
 **要解决的问题不是"消息太多",而是"每条消息各自唤醒一次"**：N 条入站 = N 个排队轮次，正文 0 字也各付一次模型调用（#5 实测 4 条 → 4 次调用）；而 `s2s_expectations` 是**逐请求**的，8 个成员就是 8 个等待、8 次超时通知，没有任何机制能合并。

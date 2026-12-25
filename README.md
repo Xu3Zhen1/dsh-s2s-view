@@ -109,24 +109,24 @@
 | 发消息 + 送达确认 | **本包** `s2s_message` / `s2s_reconcile` | 上游 `session_call` 用的是同一种 steer/followup 投递,但**不进账本** ⇒ 两条路径只有一条可确认。合并后只保留本包这条。 |
 | 唤醒 dormant(保 preset) | **本包** `s2s_resume` | 上游 `session_call` 在目标空闲时也会唤醒,但**不复现 preset**。 |
 | 大产物搬运(黑板) | **本包**(`src/board.ts` + `s2s_board`) | 原先靠上游:本包 `s2s_message` 的正文**必然进对方上下文**,6 KB 产物会污染,也没有"按需拉取"语义。现已移植:同一数据模型与保留话题前缀,`post`/`list`/`read`/`close`,并接上回传闭环。 |
-| 创建同级 root 会话 | 上游 `session_create` | **不并**。本仓定位是"唤醒已存在的会话",造会话涉及 preset 组合,与既有 G8 面冲突。 |
+| 创建同级 root 会话 | **宿主** `schedule_create`(`target.create`) | **不并**。宿主已有路径,但语义绑在 schedule 上;上游 `session_create` 已随 `dsh-call-session` 卸载。详见 §13。 |
 
 - **方案与判据**:`docs/merge-call-session-and-dsh-0.3.0-plan.md`(含升级兼容与合并两部分、验收表、弃用顺序)。
 - **上游**:`https://github.com/popu2do/dsh-call-session`,**MIT**,`Copyright (c) 2026 dsh-call-session Contributors`。**清洁室实现**:只借鉴行为契约(数据模型、保留话题前缀、容量、`list` 只回首行摘要不回正文),**未复制代码**;文件头登记了上游与差异。
 - **与上游的四处差异(已实现)**:①`close` 只归档不删;②`list` 不回正文全文;③**满额拒绝新写**而不是静默淘汰最旧;④无 TTL/过期时钟、无防抖、无 web/host-gateway/client 半边。
 
-## 升级兼容(DSH 0.3.0-rc.1 / rc.2)
+## 升级兼容(DSH 0.3.0-rc.1 → rc.5)
 
-**现在同时支持 `0.3.0-rc.1` 与 `0.3.0-rc.2`,且已实机验证。** 历史上本包曾被 `0.3.0-rc.1` 以 `plugin_manager` 的 `incompatible-version` 拒绝(一行未加载),原因不是宿主改名,而是当时 `peerDependencies` 只到 `^0.2.0-rc.1`;`peerDependencies` 现为 `^0.1.0-rc.6 || ^0.2.0-rc.1 || ^0.3.0-rc.1`。
+**现在支持 `0.3.0-rc.1` → `0.3.0-rc.5`**(`peerDependencies` 为 `^0.1.0-rc.6 || ^0.2.0-rc.1 || ^0.3.0-rc.1`,rc.2–rc.5 都落在 `^0.3.0-rc.1` 内)。历史上本包曾被 `0.3.0-rc.1` 以 `plugin_manager` 的 `incompatible-version` 拒绝(一行未加载),原因不是宿主改名,而是当时 `peerDependencies` 只到 `^0.2.0-rc.1`。
 
 **逐包比对(rc.1 → rc.2)**:`dsh-agent` / `dsh-llm` / `dsh-session` / `dsh-storage-domain` 只差 `package.json` 与 README;`dsh-tools` 差一条注释;`dsh-session-projection` 差两条注释(`lib/index.js` 无代码差异);`dsh-agent-loop` 只改了被废弃的 `agents` 配置项。所以"兼容 rc.1"不是推断,是这两个版本共用同一套接口。
 
 **两个边界,写清楚免得被误读**:
 
 - **不含 `0.4.0-rc.1`**。要支持它得加 `|| ^0.4.0-rc.*`,而那是未经 G7/G8 验证的加载路径。
-- **区间会顺带放过 `0.3.0-rc.4`**(npm `next` 就是它),区间本身表达不了"只接受测过的版本" —— **升到 rc.4 必须重跑端到端**。
+- **区间会顺带放过小版本**(区间表达不了"只接受测过的版本") —— 所以 rc.4 与 rc.5 都是**单独实测**的,见本节末尾。
 
-**两个已知缺口(不是缺陷,是覆盖缺口)**:①`devDependencies` 仍钉 `0.1.0-rc.6`,即 `pnpm run typecheck` 编译的是**比 peer 区间更旧的面**,0.3 里被移除的接口对 G1 不可见;②`agent.followup` / `inject` / `status` / `inbox` 实际来自 `dsh-agent-loop` 的 `ReactLoopAgent`,不在 `dsh-agent` 的 `Agent` 上(rc.1/rc.2 一致,但属未声明依赖)。
+**一个已闭的缺口 + 一个仍存在的口径**:①`devDependencies` 已从 `0.1.0-rc.6` 抬到 `0.3.0-rc.5`(G1 现在编译的是与宿主同代的面);②`agent.followup` / `inject` / `status` / `inbox` 实际来自 `dsh-agent-loop` 的 `ReactLoopAgent`,不在 `dsh-agent` 的 `Agent` 上 —— 已把 `dsh-agent-loop` 显式声明进 `peerDependencies`(issue #2)。
 
 历史背景:两处投影读接口在 `v0.2.3-alpha.4` 已被**移除**,本包用 `typeof` 守卫适配:
 
@@ -160,7 +160,14 @@ pnpm run build         # G3 · 三份产物,见下
 
 MIT。
 
-**rc.4 已实测（2026-12-19，本项目自己的读数）**：`devDependencies` 抬到 `0.3.0-rc.4` 后，`pnpm run typecheck` **0**、`759/759`（70 文件）、`pnpm run build` 三份产物全绿，且 **`lib/index.js` 与 rc.2 下逐字节相同**（`4E658B14 / 380,693 B`）⇒ rc.2 → rc.4 在本包实际使用的类型面上没有变化，**不需要改代码**；peer 区间 `^0.3.0-rc.1` 本来就覆盖它。端到端（G7/G8）在换宿主大版本时仍须重跑。
+**rc.4 与 rc.5 都已实测（本项目自己的读数）**：
+
+| 宿主 | 日期 | G1 | G2 | 产物 `lib/index.js` | 与上一档对照 |
+|---|---|---|---|---|---|
+| `0.3.0-rc.4` | 2026-12-19 | 0 | 759/759(70 文件) | `4E658B14 / 380,693` | 与 rc.2 **逐字节相同** |
+| `0.3.0-rc.5` | 2026-12-25 | 0 | 774/774(73 文件) | `36E192C8 / 409,458` | 与 rc.4 **逐字节相同** |
+
+两次结论一致：**产物字节相同 ⇒ 这几个小版本在本包实际使用的类型面上没有变化，不需要改代码**；peer 区间 `^0.3.0-rc.1` 本来就覆盖它们。注意这只是"我们用到的那部分接口没变"，不等于宿主 `d.ts` 全集没变。**端到端（G7/G8）在换宿主大版本时仍须重跑**。
 ## 11. 批次收集(`s2s_batch`,对应 issue #5)
 
 **要解决的问题不是"消息太多",而是"每条消息各自唤醒一次"**：N 条入站 = N 个排队轮次，正文 0 字也各付一次模型调用（#5 实测 4 条 → 4 次调用）；而 `s2s_expectations` 是**逐请求**的，8 个成员就是 8 个等待、8 次超时通知，没有任何机制能合并。
@@ -247,3 +254,51 @@ s2s_batch {action:"status", batch_id:"batch-xxx"}
 | 单点 1:1、要答复 | **静默守望** |
 | 不需要回复的通报 | 不产生期望(见 §11 的回传闭环与 `reply_required` 方向) |
 | 最终兜底 | 固定 `deadlineMs` 的 overdue 通知(不变) |
+
+## 13. 会话创建(对应 issue #6):路在宿主,但绑在 schedule 上
+
+**结论先给**:不并入本包。但"本包做不了"不是理由——**宿主本身就能造会话**,只是**模型能触达的那个入口叫 `schedule_create`**。
+
+### 13.1 三条实测事实(宿主 `0.3.0-rc.4` 与 `0.3.0-rc.5` 各核一遍,结论一致)
+
+**① 模型工具层只有 schedule 能造会话。** `@deepseek-ai/dsh-tool-schedule` 的 `schedule_create` 带 `target`:
+
+```text
+kind = "session"    → 投给已有会话,不造新会话
+kind = "new_once"   → 首次投递时造一个会话,之后都投给它
+kind = "new"        → 每次投递都造一个新会话
+create = { cwd?, agentPreset? }        ← 全部参数就这两个
+```
+
+**② 服务层其实能造空会话。** `@deepseek-ai/dsh-api-session-controller` 的 `createSession(request)`:`request.sessionId` 缺省时直接 mint 一个新会话(`createMinted`),接受 `cwd` / `agentPreset` / 放置规则。`dsh-schedule` 就是这么调的:
+
+```text
+dsh-tool-schedule.schedule_create
+  → dsh-schedule.createAgent(sessionId, create)      // 该工具包里就这三行
+  → sessionController.create({ sessionId, cwd?, agentPreset? })
+  → ctx.agents.create({ sessionId, agentOptions, meta: { cwd, agentPreset } })
+```
+
+**③ 模型侧没有任何 `create_session` 工具。** `dsh-tool-session-control` 只注册 `session_send_message`(只能发给**已存在**会话);`dsh-tool-session-query` 只读;subagent 那套造的是 **subagent 子级**,不是普通同级会话;`dsh-tool-agent-team` 是任务板。
+
+### 13.2 所以"让会话来创建新会话"今天怎么做
+
+用 `schedule_create`,把 `target` 写成三态之一(`create` 在两态里都是必填):
+
+```jsonc
+{
+  "title": "…", "prompt": "…",
+  "rrule": "DTSTART…\nRRULE:FREQ=DAILY;COUNT=1",
+  "target": { "kind": "new_once", "create": { "cwd": "G:\\…", "agentPreset": "ptc" } }
+}
+```
+
+**代价写清楚(这也正是本包不另造一个工具的理由)**:
+
+- **要造会话,先造一个投递任务**:没有"只建会话、不带第一句 prompt"的模型入口。想要空会话只能走服务层 API(`ctx.sessionController.createSession(…)`),那不是工具,且要自己处理 preset 冲突/放置规则。
+- **会话是投递的副产物**:`new_once` 在**首次投递**时创建会话;`new` 每次投递新建。语义绑在 schedule 上,不是通用的 create。
+- **preset 组合面**:`agentPreset` 直接决定新会话的 preset 层——与 G8(唤醒保真)是同一块风险面。
+
+### 13.3 结论
+
+不新增 `s2s_create`:宿主已有路,再加一条等于**两个入口各自维护 preset 与放置规则**;本包定位仍是"唤醒已存在的会话"。真要"建一个空会话",那是宿主 API 的事,不是本插件的工具面。
